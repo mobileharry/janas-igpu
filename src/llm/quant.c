@@ -348,6 +348,24 @@ void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n)
     q8k_quantize_ref(x, y, n);
 }
 
+void janas_q8k_quantize2(const float *x, struct janas_block_q8k *q1,
+                         struct janas_block_q8k *q2, size_t n, int layout32)
+{
+    janas_q8k_quantize(x, q1, n);
+    size_t nb = n / JANAS_QK;
+    float res[JANAS_QK];
+    for (size_t b = 0; b < nb; b++) {
+        for (size_t i = 0; i < JANAS_QK; i++) {
+            size_t k = b * JANAS_QK + i;
+            float recon = layout32
+                              ? q1[b].d32[i / 32] * (float)q1[b].qs32[i]
+                              : q1[b].d * (float)q1[b].qs[i];
+            res[i] = x[k] - recon;
+        }
+        janas_q8k_quantize(res, q2 + b, JANAS_QK);
+    }
+}
+
 void janas_q8k_quantize_det(const float *x, struct janas_block_q8k *y, size_t n)
 {
     x = janas_sparse_probe(x, n);

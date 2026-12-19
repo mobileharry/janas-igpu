@@ -559,6 +559,11 @@ int janas_mxfp4_to_q8_0(const uint8_t *in, struct janas_block_q8_0 *out,
 
 /* Quantizes n floats (n multiple of JANAS_QK) into n / JANAS_QK blocks. */
 void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n);
+/* Two-pass activation (inferzero precise q2): values in q1, rounding residual
+   requantized into q2. layout32 reconstructs the first pass with the blocks
+   of 32 (Q8_0 weights), otherwise the 256-value block (Q4_K etc.). */
+void janas_q8k_quantize2(const float *x, struct janas_block_q8k *q1,
+                         struct janas_block_q8k *q2, size_t n, int layout32);
 
 /* The same with deterministic operations only (no division): what the
    GPU reproduces bit for bit, for values a GPU may also compute. */

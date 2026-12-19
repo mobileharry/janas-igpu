@@ -635,6 +635,8 @@ struct janas_llm_model {
     /* the inputs of the mixes' quantized matrices (an MTP block's), in Q8_K
        (blk x hc_n x d_model / 256); its MTP block's final mix */
     struct janas_block_q8k *hc_q;
+    struct janas_block_q8k *hc_q2;
+    float *hc_tmp;
     const struct janas_jns_tensor *mtp_hco_norm, *mtp_hco_down, *mtp_hco_up;
     /* its n-gram embeddings: the layer (n_layer: none), the longest n-gram,
        heads per length and a head's numbers (a row of the table), the

@@ -386,6 +386,19 @@ void janas_m_hc_free(struct janas_llm_model *m)
 
 /* --------------------------------------------------------- the products */
 
+/* JANAS_PRECISE_MIX_F32=1: BF16 mixer rows on f32 activations, as
+   inferzero's precise hc_mix does (hc_bf16() -> f32_mode=1 -> hc_gemm_f32);
+   default keeps the bf16-rounded input of the production path. */
+static int precise_mix_f32(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("JANAS_PRECISE_MIX_F32");
+        on = e && atoi(e) > 0;
+    }
+    return on;
+}
+
 /* y (n rows of t's rows) = scale t x (n rows of t's columns): bf16 on x at
    bf16 (xb), or a quantized matrix on x in Q8_K (q) */
 static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
@@ -394,7 +407,8 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
 {
     uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
     if (t->type == 30) {
-        janas_m_bf16_product(m, data(m, t), xb, y, rows, cols, n, scale);
+        janas_m_bf16_product(m, data(m, t), precise_mix_f32() ? x : xb, y,
+                             rows, cols, n, scale);
         return;
     }
     /* LookAtMyQuant's (lamq.h): on the floats themselves */

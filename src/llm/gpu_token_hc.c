@@ -11,6 +11,7 @@
  */
 #include "gpu_token_impl.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
@@ -21,6 +22,18 @@
 #include "hc_comb.h" /* janas_spv_hc_comb */
 #include "ng_gate.h" /* janas_spv_ng_gate */
 #include "ng_conv.h" /* janas_spv_ng_conv */
+
+/* JANAS_PRECISE_MIX_F32=1: the precise path's f32 activation inputs to BF16
+   mixer rows (inferzero hc_mix f32_mode=1 / hc_gemm_f32). */
+static int precise_mix_f32(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("JANAS_PRECISE_MIX_F32");
+        on = e && atoi(e) > 0;
+    }
+    return on;
+}
 
 void janas_gt_rec_bf16(struct janas_gpu *g, VkPipeline *bound,
                        VkDeviceAddress w, VkDeviceAddress x, VkDeviceAddress y,
@@ -91,23 +104,26 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* the gates' low rank: down / hc, its SiLU and bf16; up; and inject
        beside them, on the same input. Each matrix bf16 or Q8_0 by its own
        kind */
+    int f32mix = precise_mix_f32();
     janas_gt_rec_dense(g, bound, dk,
                        janas_gt_addr_of(g, down,
                                         janas_gt_hc_bytes(dk, r, hd)),
-                       B + t->o_hxb, B + t->o_lo, r, hd, r, n,
-                       1.0f / (float)hc);
+                       B + (f32mix ? t->o_hxn : t->o_hxb), B + t->o_lo, r,
+                       hd, r, n, 1.0f / (float)hc);
     if (inject)
         janas_gt_rec_dense(g, bound, ik,
                            janas_gt_addr_of(g, inject,
                                             janas_gt_hc_bytes(ik, hc, hd)),
-                           B + t->o_hxb, B + t->o_inj, hc, hd, hc, n, 1.0f);
+                           B + (f32mix ? t->o_hxn : t->o_hxb), B + t->o_inj,
+                           hc, hd, hc, n, 1.0f);
     janas_g_compute_barrier(g);
     rec_act(g, t, bound, B + t->o_lo, B + t->o_lob, n * r, 1);
     janas_g_compute_barrier(g);
     janas_gt_rec_dense(g, bound, uk,
                        janas_gt_addr_of(g, up,
                                         janas_gt_hc_bytes(uk, hd, r)),
-                       B + t->o_lob, B + t->o_hg, hd, r, hd, n, 1.0f);
+                       B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg, hd, r,
+                       hd, n, 1.0f);
     janas_g_compute_barrier(g);
     /* the input: the streams' mean, each times sigmoid(its gate) */
     struct push_hm pm = {.d = dm, .hc = hc};

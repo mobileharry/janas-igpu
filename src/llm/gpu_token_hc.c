@@ -5,9 +5,9 @@
  * GPU (gpu_token_impl.h): the mixes that make each sublayer's input from
  * the four streams of the residual, the combines that add its output back,
  * and the n-gram embeddings of its second layer, as model_hc.c computes
- * them. The mixes' products are bf16 (or Q8_0, JANAS_HC_MIX=q8) on inputs
- * rounded to bf16, in dense_mm.comp's tiles; the norms and sums in the GPU's
- * order, NOT bit for bit with the CPU.
+ * them. Each mix matrix's product is bf16 or Q8_0 as that matrix's kind
+ * says, on inputs rounded to bf16, in dense_mm.comp's tiles; the norms and
+ * sums in the GPU's order, NOT bit for bit with the CPU.
  */
 #include "gpu_token_impl.h"
 
@@ -75,6 +75,9 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     const uint16_t *down = k < 2 ? ly->hc_down[k] : md->hco_down,
                    *up = k < 2 ? ly->hc_up[k] : md->hco_up,
                    *inject = k < 2 ? ly->hc_inject[k] : NULL;
+    int dk = k < 2 ? ly->hc_down_kind[k] : md->hco_down_kind;
+    int uk = k < 2 ? ly->hc_up_kind[k] : md->hco_up_kind;
+    int ik = k < 2 ? ly->hc_inject_kind[k] : 0;
     /* each stream normalized, and at bf16 */
     struct push_hn pn = {.d = dm, .hc = hc, .eps = md->eps};
     janas_g_push_addr(pn.res, B + t->o_res);
@@ -86,20 +89,24 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, hc, n, 1);
     janas_g_compute_barrier(g);
     /* the gates' low rank: down / hc, its SiLU and bf16; up; and inject
-       beside them, on the same input. Down and up bf16, or Q8_0 (hc_q8) */
-    int kind = md->hc_q8 ? 2 : 1;
-    size_t mb = md->hc_q8 ? (size_t)r * hd / 32 * 34 : (size_t)r * hd * 2;
-    janas_gt_rec_dense(g, bound, kind, janas_gt_addr_of(g, down, mb),
+       beside them, on the same input. Each matrix bf16 or Q8_0 by its own
+       kind */
+    janas_gt_rec_dense(g, bound, dk,
+                       janas_gt_addr_of(g, down,
+                                        janas_gt_hc_bytes(dk, r, hd)),
                        B + t->o_hxb, B + t->o_lo, r, hd, r, n,
                        1.0f / (float)hc);
     if (inject)
-        janas_gt_rec_bf16(g, bound,
-                          janas_gt_addr_of(g, inject, (size_t)hc * hd * 2),
-                          B + t->o_hxb, B + t->o_inj, hc, hd, hc, n, 1.0f);
+        janas_gt_rec_dense(g, bound, ik,
+                           janas_gt_addr_of(g, inject,
+                                            janas_gt_hc_bytes(ik, hc, hd)),
+                           B + t->o_hxb, B + t->o_inj, hc, hd, hc, n, 1.0f);
     janas_g_compute_barrier(g);
     rec_act(g, t, bound, B + t->o_lo, B + t->o_lob, n * r, 1);
     janas_g_compute_barrier(g);
-    janas_gt_rec_dense(g, bound, kind, janas_gt_addr_of(g, up, mb),
+    janas_gt_rec_dense(g, bound, uk,
+                       janas_gt_addr_of(g, up,
+                                        janas_gt_hc_bytes(uk, hd, r)),
                        B + t->o_lob, B + t->o_hg, hd, r, hd, n, 1.0f);
     janas_g_compute_barrier(g);
     /* the input: the streams' mean, each times sigmoid(its gate) */

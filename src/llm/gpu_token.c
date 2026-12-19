@@ -19,6 +19,20 @@
 #include "gpu_token_impl.h"
 #include "quant.h"
 
+int janas_gt_hc_kind(uint32_t type)
+{
+    return type == 30 ? 1 : type == JANAS_Q8_0 ? 2 : 0;
+}
+
+size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols)
+{
+    if (kind == 1)
+        return (size_t)rows * cols * 2;
+    if (kind == 2 && cols % 32 == 0)
+        return (size_t)rows * (cols / 32) * 34;
+    return 0;
+}
+
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
 
 #include "norm_quant.h"  /* janas_spv_norm_quant */
@@ -195,18 +209,17 @@ static const char *check_ffn(const struct janas_gpu *g,
     return NULL;
 }
 
-/* qwen4exp's streams: every mix's matrices where the GPU reads them, bf16
-   (down and up Q8_0 with JANAS_HC_MIX=q8), the n-gram layer's pieces, the ring
-   of the conv's inputs and the attention's inputs kept for the indexer. */
+/* qwen4exp's streams: every mix's matrices where the GPU reads them, each
+   bf16 or Q8_0 as its tensor's type says (janas_gt_hc_kind), the n-gram
+   layer's pieces, the ring of the conv's inputs and the attention's inputs
+   kept for the indexer. */
 static int check_hc(const struct janas_gpu *g,
                     const struct janas_gpu_tok_model *md, char *err, size_t len)
 {
     size_t hd = (size_t)md->hc * md->dm, r = md->hc_rank;
-    if (md->hc < 2 || md->hc > 16 || r % 32 || hd % 256 || !g->pipe_dm[1] ||
-        (md->hc_q8 && !g->pipe_dm[2]))
+    if (md->hc < 2 || md->hc > 16 || r % 32 || hd % 256)
         return fail(err, len, "streams of a shape the shaders do not take");
-    /* down and up: bf16, or Q8_0 */
-    size_t mb = md->hc_q8 ? r * hd / 32 * 34 : r * hd * 2;
+    int used[3] = {0, 0, 0};
     for (uint32_t l = 0; l <= md->n_layer; l++)
         for (int k = 0; k < (l < md->n_layer ? 2 : 1); k++) {
             const struct janas_gpu_tok_layer *ly =
@@ -215,13 +228,29 @@ static int check_hc(const struct janas_gpu *g,
             const uint16_t *dw = ly ? ly->hc_down[k] : md->hco_down,
                            *uw = ly ? ly->hc_up[k] : md->hco_up,
                            *iw = ly ? ly->hc_inject[k] : NULL;
-            if (!janas_gt_addr_of(g, nw, hd * 4) ||
-                !janas_gt_addr_of(g, dw, mb) || !janas_gt_addr_of(g, uw, mb) ||
-                (ly && !janas_gt_addr_of(g, iw, md->hc * hd * 2)))
+            int dk = ly ? ly->hc_down_kind[k] : md->hco_down_kind;
+            int uk = ly ? ly->hc_up_kind[k] : md->hco_up_kind;
+            int ik = ly ? ly->hc_inject_kind[k] : 0;
+            size_t db = janas_gt_hc_bytes(dk, (uint32_t)r, (uint32_t)hd),
+                   ub = janas_gt_hc_bytes(uk, (uint32_t)hd, (uint32_t)r),
+                   ib = ly ? janas_gt_hc_bytes(ik, md->hc, (uint32_t)hd) : 0;
+            if (!dk || !uk || (ly && !ik) || !db || !ub || (ly && !ib))
                 return fail(err, len,
-                            "a mix of the streams not in bf16 where the GPU "
-                            "reads it");
+                            "a mix of the streams of a type or shape the "
+                            "shaders do not take");
+            used[dk] = 1;
+            used[uk] = 1;
+            if (ly)
+                used[ik] = 1;
+            if (!janas_gt_addr_of(g, nw, hd * 4) ||
+                !janas_gt_addr_of(g, dw, db) ||
+                !janas_gt_addr_of(g, uw, ub) ||
+                (ly && !janas_gt_addr_of(g, iw, ib)))
+                return fail(err, len,
+                            "a mix of the streams out of the GPU's reach");
         }
+    if ((used[1] && !g->pipe_dm[1]) || (used[2] && !g->pipe_dm[2]))
+        return fail(err, len, "streams of a shape the shaders do not take");
     if (md->ng_layer < md->n_layer) {
         const struct janas_gpu_tok_layer *ly = &md->layers[md->ng_layer];
         if (!md->ng_emb || md->ng_kernel == 0 || md->ng_kernel > 8 ||

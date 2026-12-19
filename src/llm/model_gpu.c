@@ -64,9 +64,8 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
        ba_split) */
     int q35 = (m->a->rec == JANAS_REC_Q35 || m->a->rec == JANAS_REC_NEXT) &&
               m->a->attn_gate;
-    /* qwen4exp: qwen3.5's layers inside its streams (model_hc.c), with its
-       mixes in bf16 as the file has them, or their down and up rewritten
-       as Q8_0 (JANAS_HC_MIX=q8) */
+    /* qwen4exp: qwen3.5's layers inside its streams (model_hc.c), with each
+       mix matrix in bf16 or Q8_0 as the file (or JANAS_HC_MIX=q8) has it */
     /* Gemma 4's dense layers (sliding windows, sandwich norms, GELU,
        sixteen-bit keys and values, the soft cap on the CPU after); not yet
        its per-layer embeddings (E2B, E4B) */
@@ -79,7 +78,6 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
             return "per-layer embeddings of a type the token's shaders do "
                    "not take";
     if (m->a->hc) {
-        int mt = m->hc_quant[0] ? JANAS_Q8_0 : 30; /* down and up's */
         for (uint32_t l = 0; l <= m->n_layer; l++)
             for (int k = 0; k < (l < m->n_layer ? 2 : 1); k++) {
                 const struct layer *ly = l < m->n_layer ? &m->layers[l] : NULL;
@@ -89,7 +87,7 @@ static const char *not_for_gpu(const struct janas_llm_model *m)
                     ly ? ly->hc_inject[k] : NULL};
                 for (int i = 0; i < 3; i++)
                     if ((i < 2 || ly) &&
-                        (!t[i] || (int)t[i]->type != (i < 2 ? mt : 30)))
+                        (!t[i] || janas_gt_hc_kind(t[i]->type) == 0))
                         return "mixes of the streams of a type the GPU does "
                                "not take";
             }
@@ -459,7 +457,8 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
     size_t hd = (size_t)m->hc_n * m->d_model;
     md->hc = m->hc_n;
     md->hc_rank = m->hc_rank;
-    md->hc_q8 = m->hc_quant[0] != 0;
+    md->hco_down_kind = (uint8_t)janas_gt_hc_kind(m->hco_down->type);
+    md->hco_up_kind = (uint8_t)janas_gt_hc_kind(m->hco_up->type);
     md->hco_norm = f32(m, m->hco_norm);
     md->hco_down = data(m, m->hco_down);
     md->hco_up = data(m, m->hco_up);
@@ -838,6 +837,12 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                 g->hc_down[k] = data(m, ly->hc_down[k]);
                 g->hc_up[k] = data(m, ly->hc_up[k]);
                 g->hc_inject[k] = data(m, ly->hc_inject[k]);
+                g->hc_down_kind[k] =
+                    (uint8_t)janas_gt_hc_kind(ly->hc_down[k]->type);
+                g->hc_up_kind[k] =
+                    (uint8_t)janas_gt_hc_kind(ly->hc_up[k]->type);
+                g->hc_inject_kind[k] =
+                    (uint8_t)janas_gt_hc_kind(ly->hc_inject[k]->type);
             }
             if (l == m->ng_layer) {
                 g->ng_key = task_of(m, ly->ng_key, m->hc_n * dm, dm);

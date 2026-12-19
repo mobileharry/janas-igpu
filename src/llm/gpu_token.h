@@ -20,6 +20,7 @@
 #ifndef JANAS_LLM_GPU_TOKEN_H
 #define JANAS_LLM_GPU_TOKEN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "gpu.h"
@@ -78,13 +79,15 @@ struct janas_gpu_tok_layer {
     /* qwen4exp (the model's hc): its mixes of the streams in place of the
        norms, [0] before the token mixer and [1] before the feed-forward:
        each stream's norm (hc x dm), down (rank x hc dm), up (hc dm x rank)
-       and inject (hc x hc dm), bf16; on its n-gram layer the key product
+       and inject (hc x hc dm), each matrix bf16 or Q8_0 (hc_kind: 1 bf16,
+       2 Q8_0; janas_gt_hc_kind); on its n-gram layer the key product
        (hc dm x dm), the value (dm x dm: bf16 in ng_value, or quantized in
        ng_value_q, its rows 0 where it is bf16), the key's, query's and
        conv's norms (hc dm each) and the conv's taps (hc dm x kernel,
        channel-major) */
     const float *hc_norm[2];
     const uint16_t *hc_down[2], *hc_up[2], *hc_inject[2];
+    uint8_t hc_down_kind[2], hc_up_kind[2], hc_inject_kind[2];
     struct janas_matvec_task ng_key;
     const uint16_t *ng_value;
     struct janas_matvec_task ng_value_q;
@@ -212,9 +215,8 @@ struct janas_gpu_tok_model {
        feed-forwards' widths (eff, ff) may end inside a group of 256: then
        their buffers are padded to whole groups of zeros. */
     uint32_t hc, hc_rank;
-    /* the mixes' down and up rewritten as Q8_0 (JANAS_HC_MIX=q8: blocks
-       of 32, rows of a whole number of them), their injects still bf16 */
-    int hc_q8;
+    /* the output mix's matrix formats: 1 bf16, 2 Q8_0 (janas_gt_hc_kind) */
+    uint8_t hco_down_kind, hco_up_kind;
     const float *hco_norm;
     const uint16_t *hco_down, *hco_up;
     uint32_t ng_layer, ng_kernel, ng_len, ng_cap;
@@ -231,6 +233,13 @@ struct janas_gpu_tok_model {
     uint32_t ix_heads, ix_dim, ix_top, ix_ratio;
     const float *ix_rope;
 };
+
+/* The format of a qwen4exp stream-mix matrix: 1 for BF16 (type 30), 2 for
+   Q8_0 (JANAS_Q8_0), 0 for any other type. */
+int janas_gt_hc_kind(uint32_t type);
+/* The bytes of a rows x cols stream-mix matrix of that format, or 0 when
+   the format is unknown or Q8_0's cols is not a multiple of 32. */
+size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols);
 
 struct janas_gpu_tok;
 

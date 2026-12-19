@@ -563,9 +563,10 @@ int janas_gt_rec_ffn(struct janas_gpu *g, struct janas_gpu_tok *t,
 /* gpu_token_hc.c: qwen4exp's streams. A mix (k 0 before the token mixer,
    1 before the feed-forward, 2 the output's) of the streams into the
    sublayer's input, quantized in q256 / q32 and as floats in xnf, its
-   inject (none for the output's) into o_inj; a combine of the sublayer's
-   output (out) into the streams; the n-gram layer; the streams set to the
-   embeddings at x. */
+   inject (none for the output's) into o_inj; each matrix's down, up and
+   inject is bf16 or Q8_0 by its own kind in the layer (or the model's
+   output mix); a combine of the sublayer's output (out) into the streams;
+   the n-gram layer; the streams set to the embeddings at x. */
 void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                          const struct janas_gpu_tok_model *md,
                          const struct janas_gpu_tok_layer *ly, int k,

@@ -565,8 +565,12 @@ static void mean_worker(void *arg, int tid, int n_threads)
     for (uint32_t j = t->first + (uint32_t)tid; j < t->n;
          j += (uint32_t)n_threads) {
         mean_part(m, j, 0, dm);
-        janas_q8k_quantize(m->xn + j * dm, m->xq + j * (dm / JANAS_QK),
-                           (uint32_t)dm);
+        if (m->precise_2pass && m->xq2)
+            janas_q8k_quantize2(m->xn + j * dm, m->xq + j * (dm / JANAS_QK),
+                                m->xq2 + j * (dm / JANAS_QK), (uint32_t)dm, 0);
+        else
+            janas_q8k_quantize(m->xn + j * dm, m->xq + j * (dm / JANAS_QK),
+                               (uint32_t)dm);
     }
 }
 
@@ -624,8 +628,14 @@ hc_mix(struct janas_llm_model *m, const struct janas_jns_tensor *norm,
     if (k == 1) {
         size_t dm = m->d_model;
         janas_pool_run(m->compute, mean_one_worker, &t);
-        janas_q8k_quantize(m->xn + (size_t)first * dm,
-                           m->xq + first * (dm / JANAS_QK), (uint32_t)dm);
+        if (m->precise_2pass && m->xq2)
+            janas_q8k_quantize2(m->xn + (size_t)first * dm,
+                                m->xq + first * (dm / JANAS_QK),
+                                m->xq2 + first * (dm / JANAS_QK), (uint32_t)dm,
+                                0);
+        else
+            janas_q8k_quantize(m->xn + (size_t)first * dm,
+                               m->xq + first * (dm / JANAS_QK), (uint32_t)dm);
     } else
         run(m, mean_worker, &t);
     if (inject)

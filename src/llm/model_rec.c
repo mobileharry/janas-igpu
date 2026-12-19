@@ -322,6 +322,23 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
                                           .n_vec = n,
                                           .y_stride = m->qkvz_dim}};
         janas_m_products(m, janas_m_gpu(m, 0), t, 2);
+        if (m->precise_2pass && m->xq2 && m->big2 && !m->hd.block) {
+            struct janas_matvec_task t2[2];
+            memcpy(t2, t, sizeof(t2));
+            t2[0].x = m->xq2;
+            t2[0].y = m->big2;
+            t2[1].x = m->xq2;
+            t2[1].y = m->big2 + cc;
+            janas_m_products(m, janas_m_gpu(m, 0), t2, 2);
+            for (uint32_t j = 0; j < n; j++) {
+                float *d = m->big + (size_t)j * m->qkvz_dim,
+                      *s = m->big2 + (size_t)j * m->qkvz_dim;
+                for (uint32_t i = 0; i < cc; i++)
+                    d[i] += s[i];
+                for (uint32_t i = 0; i < m->d_inner; i++)
+                    d[cc + i] += s[cc + i];
+            }
+        }
         /* beta then alpha per head, as in the grouped layout's order */
         janas_m_rec_ba(m, ly, m->xn, n);
     } else if (ly->ssm_qkv) {
@@ -351,6 +368,28 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
                                           .cols = dm,
                                           .n_vec = n}};
         janas_m_products(m, janas_m_gpu(m, 0), t, 3);
+        if (m->precise_2pass && m->xq2 && m->big2 && m->ba2 &&
+            !m->hd.block) {
+            struct janas_matvec_task t2[3];
+            memcpy(t2, t, sizeof(t2));
+            t2[0].x = m->xq2;
+            t2[0].y = m->big2;
+            t2[1].x = m->xq2;
+            t2[1].y = m->big2 + cc;
+            t2[2].x = m->xq2;
+            t2[2].y = m->ba2;
+            janas_m_products(m, janas_m_gpu(m, 0), t2, 3);
+            for (uint32_t j = 0; j < n; j++) {
+                float *d = m->big + (size_t)j * m->qkvz_dim,
+                      *s = m->big2 + (size_t)j * m->qkvz_dim;
+                for (uint32_t i = 0; i < cc; i++)
+                    d[i] += s[i];
+                for (uint32_t i = 0; i < m->d_inner; i++)
+                    d[cc + i] += s[cc + i];
+            }
+            for (size_t i = 0; i < (size_t)n * 2 * nv; i++)
+                m->ba[i] += m->ba2[i];
+        }
     } else {
         struct janas_matvec_task t[2] = {{.type = (int)ly->ssm_in->type,
                                           .w = data(m, ly->ssm_in),
@@ -367,6 +406,24 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
                                           .cols = dm,
                                           .n_vec = n}};
         janas_m_products(m, janas_m_gpu(m, 0), t, 2);
+        if (m->precise_2pass && m->xq2 && m->big2 && m->ba2 &&
+            !m->hd.block) {
+            struct janas_matvec_task t2[2];
+            memcpy(t2, t, sizeof(t2));
+            t2[0].x = m->xq2;
+            t2[0].y = m->big2;
+            t2[1].x = m->xq2;
+            t2[1].y = m->ba2;
+            janas_m_products(m, janas_m_gpu(m, 0), t2, 2);
+            for (uint32_t j = 0; j < n; j++) {
+                float *d = m->big + (size_t)j * m->qkvz_dim,
+                      *s = m->big2 + (size_t)j * m->qkvz_dim;
+                for (uint32_t i = 0; i < m->qkvz_dim; i++)
+                    d[i] += s[i];
+            }
+            for (size_t i = 0; i < (size_t)n * 2 * nv; i++)
+                m->ba[i] += m->ba2[i];
+        }
     }
     if (janas_m_on_cur(m)) {
         janas_m_rec_core(m, ly, n, ta);
@@ -413,6 +470,11 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         if (m->hd.block && !m->hd_off) /* rotated: value heads regrouped */
             janas_m_hd_quantize(m, m->att, m->d_inner, NULL, 0, m->attq, nbi,
                                 m->d_inner, n, 1, 0);
+        else if (m->precise_2pass && m->attq2)
+            for (uint32_t j = 0; j < n; j++)
+                janas_q8k_quantize2(m->att + (size_t)j * m->d_inner,
+                                    m->attq + j * nbi, m->attq2 + j * nbi,
+                                    m->d_inner, 0);
         else
             for (uint32_t j = 0; j < n; j++)
                 janas_q8k_quantize(m->att + (size_t)j * m->d_inner,
@@ -425,6 +487,14 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
                                        .cols = m->d_inner,
                                        .n_vec = n};
         janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+        if (m->precise_2pass && m->attq2 && m->big && !m->hd.block) {
+            struct janas_matvec_task to2 = to;
+            to2.x = m->attq2;
+            to2.y = m->big;
+            janas_m_products(m, janas_m_gpu(m, 0), &to2, 1);
+            for (size_t i = 0; i < (size_t)n * dm; i++)
+                m->xn[i] += m->big[i];
+        }
     }
     trace_row(m, "ssm_out", m->xn + (size_t)(n - 1) * dm, dm);
     for (uint32_t i = 0; i < n * dm; i++)

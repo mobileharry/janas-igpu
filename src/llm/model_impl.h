@@ -432,7 +432,8 @@ struct janas_llm_model {
      */
     uint32_t blk;
     uint32_t *tok_first, *tok_fill, *tok_list; /* moe_block's per token rows */
-    float *x, *xn, *q, *kk, *vv, *att, *router, *rope_cos, *rope_sin;
+    float *x, *xn, *q, *kk, *vv, *q2, *kk2, *vv2, *att, *router, *rope_cos,
+        *rope_sin;
     struct janas_attn *attn;
     /* Gemma 4: the sliding-window layers' RoPE table and attention, and the
        residual kept aside while the FFN's output is normalized */
@@ -489,8 +490,8 @@ struct janas_llm_model {
     const void *vs_owner;
     float *vs_y; /* their logits, vs_cap vectors */
     uint32_t vs_cap;
-    float *big, *qgate, *ba, *mixed, *conv_out, *beta, *decay;
-    struct janas_block_q8k *xq, *attq;
+    float *big, *big2, *qgate, *ba, *ba2, *mixed, *conv_out, *beta, *decay;
+    struct janas_block_q8k *xq, *attq, *attq2;
     /* routed experts: one pair per (token, chosen expert), sorted by expert,
        then one pair per token for the shared expert */
     uint32_t *pair_tok, *pair_exp, *order, *count, *glist;

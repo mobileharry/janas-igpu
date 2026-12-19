@@ -1723,7 +1723,11 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
     for (uint32_t j = 0; j < n; j++) {
         rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
                  f32(m, ly->attn_norm), dm, m->eps);
-        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
+        if (m->precise_2pass && m->xq2)
+            janas_q8k_quantize2(m->xn + (size_t)j * dm, m->xq + j * nbd,
+                                m->xq2 + j * nbd, dm, 0);
+        else
+            janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
     /* a head grafted on a model with rotated weights (Qwen3.8-27B's on
        PrismML's Bonsai): the block's weights are the head's own */
@@ -1732,7 +1736,11 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
     for (uint32_t j = 0; j < n; j++) {
         rms_norm(m->xn + (size_t)j * dm, m->x + (size_t)j * dm,
                  f32(m, ly->ffn_norm), dm, m->eps);
-        janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
+        if (m->precise_2pass && m->xq2)
+            janas_q8k_quantize2(m->xn + (size_t)j * dm, m->xq + j * nbd,
+                                m->xq2 + j * nbd, dm, 0);
+        else
+            janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }
     int moe = janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, n,
                                 MOE_ALL);
@@ -1747,6 +1755,9 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
         if (m->hd.block)
             janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
                                     m->xq + j * nbd, dm, 0, 0);
+        else if (m->precise_2pass && m->xq2)
+            janas_q8k_quantize2(m->xn + (size_t)j * dm, m->xq + j * nbd,
+                                m->xq2 + j * nbd, dm, 0);
         else
             janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * nbd, dm);
     }

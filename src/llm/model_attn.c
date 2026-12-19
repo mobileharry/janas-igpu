@@ -232,6 +232,9 @@ static void att_out_tok(struct janas_llm_model *m, const struct layer *ly,
     if (m->hd.block && !m->hd_off)
         janas_hadamard_quantize(&m->hd, a, m->attq + j * (qd / JANAS_QK), qd, 0,
                                 0);
+    else if (m->precise_2pass && m->attq2)
+        janas_q8k_quantize2(a, m->attq + j * (qd / JANAS_QK),
+                            m->attq2 + j * (qd / JANAS_QK), qd, 0);
     else
         janas_q8k_quantize(a, m->attq + j * (qd / JANAS_QK), qd);
 }
@@ -326,6 +329,26 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                       .cols = cin,
                                       .n_vec = n}};
     janas_m_products(m, janas_m_gpu(m, 0), t, (size_t)nt);
+    if (m->precise_2pass && m->xq2 && m->q2 && m->kk2 && m->vv2 &&
+        !ly->wide_in && !m->hd.block) {
+        struct janas_matvec_task t2[3];
+        memcpy(t2, t, sizeof(t2));
+        t2[0].x = m->xq2;
+        t2[0].y = qout == m->big ? m->q2 : m->q2;
+        t2[1].x = m->xq2;
+        t2[1].y = m->kk2;
+        t2[2].x = m->xq2;
+        t2[2].y = m->vv2;
+        janas_m_products(m, janas_m_gpu(m, 0), t2, (size_t)nt);
+        for (size_t i = 0; i < (size_t)n * (m->a->attn_gate ? 2 * qd : qd); i++)
+            qout[i] += m->q2[i];
+        if (ly->wk)
+            for (size_t i = 0; i < (size_t)n * kvd; i++)
+                m->kk[i] += m->kk2[i];
+        if (ly->wv)
+            for (size_t i = 0; i < (size_t)n * kvd; i++)
+                m->vv[i] += m->vv2[i];
+    }
     if (nt == 2) /* Gemma 4's full layers: V is K, before K's norm */
         memcpy(m->vv, m->kk, (size_t)n * kvd * sizeof(float));
     /* qwen4exp: past its budget, the sparse attention - not in its MTP
@@ -363,6 +386,14 @@ void janas_m_attn_layer(struct janas_llm_model *m, const struct layer *ly,
                                    .cols = qd,
                                    .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
+    if (m->precise_2pass && m->attq2 && m->big && !m->hd.block) {
+        struct janas_matvec_task to2 = to;
+        to2.x = m->attq2;
+        to2.y = m->big;
+        janas_m_products(m, janas_m_gpu(m, 0), &to2, 1);
+        for (size_t i = 0; i < (size_t)n * dm; i++)
+            m->xn[i] += m->big[i];
+    }
     if (ly->post_attn)
         janas_m_post_norm(m, f32(m, ly->post_attn), n);
     janas_m_residual(m, n);

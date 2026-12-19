@@ -1460,6 +1460,16 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->q = out_alloc(m, B * qd * sizeof(float));
     m->kk = out_alloc(m, B * kvd * sizeof(float));
     m->vv = out_alloc(m, B * kvd * sizeof(float));
+    if (m->precise_2pass) {
+        size_t qrows = m->a->attn_gate ? 2 * qd : qd;
+        m->q2 = out_alloc(m, B * qrows * sizeof(float));
+        m->kk2 = out_alloc(m, B * kvd * sizeof(float));
+        m->vv2 = out_alloc(m, B * kvd * sizeof(float));
+        if (!m->q2 || !m->kk2 || !m->vv2) {
+            snprintf(err, err_len, "out of memory for two-pass attention buffers");
+            goto fail;
+        }
+    }
     m->att = malloc(B * inner * sizeof(float));
     m->router = malloc(B * m->n_expert * sizeof(float));
     m->rope_cos = malloc(B * m->n_rot / 2 * sizeof(float));
@@ -1502,6 +1512,14 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
     }
     m->attq = malloc(B * inner / JANAS_QK * sizeof(*m->attq));
+    if (m->precise_2pass) {
+        m->attq2 = malloc(B * inner / JANAS_QK * sizeof(*m->attq2));
+        m->ba2 = out_alloc(m, B * 2 * m->n_vh * sizeof(float));
+        if (!m->attq2 || !m->ba2) {
+            snprintf(err, err_len, "out of memory for two-pass state buffers");
+            goto fail;
+        }
+    }
     m->pair_tok = malloc(P * sizeof(uint32_t));
     m->pair_exp = malloc(P * sizeof(uint32_t));
     m->order = malloc(P * sizeof(uint32_t));
@@ -1625,6 +1643,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     if (m->a->attn_gate || m->a->rec) {
         /* the gated queries, and the DeltaNet's fused projections */
         m->big = out_alloc(m, B * bigw * sizeof(float));
+        if (m->precise_2pass) {
+            m->big2 = out_alloc(m, B * bigw * sizeof(float));
+            if (!m->big2) {
+                snprintf(err, err_len, "out of memory for two-pass projection");
+                goto fail;
+            }
+        }
         m->qgate = malloc(B * qd * sizeof(float));
         if (!m->big || !m->qgate) {
             snprintf(err, err_len, "out of memory");
@@ -2138,6 +2163,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_m_neurons_free(m);
     free(m->xq);
     free(m->attq);
+    free(m->attq2);
     free(m->pair_tok);
     free(m->pair_exp);
     free(m->order);

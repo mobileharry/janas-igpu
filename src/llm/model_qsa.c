@@ -944,14 +944,19 @@ void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
     if (!m->ix_heads || !ly->ix_q)
         return;
     uint32_t dm = m->d_model, d = m->ix_dim, nh = m->ix_heads;
-    /* the indexer's keys and queries from the layer's input, at bf16, for
-       every row of the pass */
-    for (size_t i = 0; i < (size_t)n * dm; i++)
-        m->ix_xb[i] = janas_m_round_bf16(m->xn[i]);
-    janas_m_bf16_product(m, data(m, ly->ix_k), m->ix_xb, m->ix_kb, d, dm, n,
+    /* the indexer's keys and queries from the layer's input: the precise
+       two-pass path uses f32 activations on the BF16 rows (inferzero's
+       precise indexer), the default rounds to bf16 first */
+    const float *ix_in = m->xn;
+    if (!m->precise_2pass) {
+        for (size_t i = 0; i < (size_t)n * dm; i++)
+            m->ix_xb[i] = janas_m_round_bf16(m->xn[i]);
+        ix_in = m->ix_xb;
+    }
+    janas_m_bf16_product(m, data(m, ly->ix_k), ix_in, m->ix_kb, d, dm, n,
                          1.0f);
-    janas_m_bf16_product(m, data(m, ly->ix_q), m->ix_xb, m->ix_qs, nh * d, dm,
-                         n, 1.0f);
+    janas_m_bf16_product(m, data(m, ly->ix_q), ix_in, m->ix_qs, nh * d, dm, n,
+                         1.0f);
     /* then each piece on its own sequence's keys (janas_llm_model_forward_
        parts); one on m->cur otherwise */
     if (janas_m_on_cur(m)) {

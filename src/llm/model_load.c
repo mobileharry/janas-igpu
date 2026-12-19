@@ -2461,8 +2461,13 @@ uint32_t janas_llm_prefill_block(const struct janas_jns *j, uint32_t at_least)
                (x[2].type == JANAS_Q4_K || x[2].type == JANAS_Q6_K ||
                 x[2].type == JANAS_Q6_K_P);
     }
-    const char *pb = getenv("JANAS_PREFILL_BLOCK");
+    const char *pb = getenv("JANAS_PREFILL_BLOCK"),
+               *cp = getenv("JANAS_CHUNK_PREFILL");
     long v = pb ? atol(pb) : fast ? 512 : 256;
+    if (cp && atoi(cp) > 0) {
+        const char *cs = getenv("JANAS_CHUNK_SIZE");
+        v = cs && atol(cs) > 0 ? atol(cs) : 1024;
+    }
     if (v < (long)at_least)
         v = (long)at_least;
     /* even: the NPU's whole layers run a block in two halves, and an odd

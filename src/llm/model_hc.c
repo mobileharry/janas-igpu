@@ -393,8 +393,9 @@ static int precise_mix_f32(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("JANAS_PRECISE_MIX_F32");
-        on = e && atoi(e) > 0;
+        const char *e = getenv("JANAS_PRECISE_MIX_F32"),
+                   *c = getenv("JANAS_CHUNK_PREFILL");
+        on = e ? atoi(e) > 0 : (c && atoi(c) > 0);
     }
     return on;
 }

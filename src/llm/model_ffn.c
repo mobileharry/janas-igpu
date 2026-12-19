@@ -247,6 +247,9 @@ static void act_worker(void *arg, int tid, int n_threads)
         if (m->hd.block && !m->hd_off) /* rotated (fw = ff: whole blocks) */
             janas_hadamard_quantize(&m->hd, h, m->hq + g * stride / JANAS_QK,
                                     fw, 0, 1);
+        else if (m->precise_2pass && m->hq2)
+            janas_q8k_quantize2(h, m->hq + g * stride / JANAS_QK,
+                                m->hq2 + g * stride / JANAS_QK, fw, 0);
         else
             janas_q8k_quantize_det(h, m->hq + g * stride / JANAS_QK, fw);
     }
@@ -369,18 +372,26 @@ static void run_experts(struct janas_llm_model *m,
     size_t nbd = dm / JANAS_QK, nbf = ff / JANAS_QK;
     const struct janas_block_q8k *xs = m->moe_xq;
     struct janas_matvec_task t1[2 * MAX_RUNS], t2[MAX_RUNS];
+    struct janas_matvec_task t1b[2 * MAX_RUNS], t2b[MAX_RUNS];
     struct janas_neuron_run nr[MAX_RUNS]; /* down by neuron: no product */
-    uint32_t ng = 0, n1 = 0, n2 = 0, nn = 0;
+    uint32_t ng = 0, n1 = 0, n2 = 0, nn = 0, n1b = 0, n2b = 0;
+    int tp = m->precise_2pass && m->moe_xq2 && m->xg2 && m->hq2 &&
+             m->gate2 && m->up2 && m->dout2 && !m->hd.block;
     /* one run - a dense model's feed-forward, a shared expert - may go to
        the NPU whole (model_npu.c), the CPU computing the others meanwhile */
     struct janas_m_npu_ffn nf = {0};
     int nf_run = -1;
     for (uint32_t r = 0; r < n_runs; r++) {
         uint32_t a = runs[r].a, cnt = runs[r].b - runs[r].a;
-        for (uint32_t g = a; g < runs[r].b; g++)
+        for (uint32_t g = a; g < runs[r].b; g++) {
             memcpy(m->xg + (size_t)g * nbd,
                    xs + (size_t)m->pair_tok[m->order[g]] * nbd,
                    nbd * sizeof(*m->xg));
+            if (tp)
+                memcpy(m->xg2 + (size_t)g * nbd,
+                       m->moe_xq2 + (size_t)m->pair_tok[m->order[g]] * nbd,
+                       nbd * sizeof(*m->xg2));
+        }
         if (nf_run < 0 && m->npu &&
             janas_m_npu_ffn_begin(m, runs[r].base, runs[r].plane, runs[r].mx,
                                   m->xg + (size_t)a * nbd, cnt,
@@ -413,6 +424,12 @@ static void run_experts(struct janas_llm_model *m,
                 .n_vec = cnt,
                 .x_stride = nbd,
                 .y_stride = ff};
+            if (tp) {
+                t1b[n1b] = t1[n1 - 1];
+                t1b[n1b].x = m->xg2 + (size_t)a * nbd;
+                t1b[n1b].y = (p ? m->up2 : m->gate2) + (size_t)a * ff;
+                n1b++;
+            }
         }
         const struct janas_jns_matrix *d = &runs[r].mx[JANAS_JNS_DOWN];
         if (d->type == JANAS_Q6_K_PN) {
@@ -450,10 +467,27 @@ static void run_experts(struct janas_llm_model *m,
             .n_vec = cnt,
             .x_stride = nbf,
             .y_stride = dm};
+        if (tp) {
+            t2b[n2b] = t2[n2 - 1];
+            t2b[n2b].x = m->hq2 + (size_t)a * nbf;
+            t2b[n2b].y = m->dout2 + (size_t)a * dm;
+            n2b++;
+        }
     }
+    if (tp && nn)
+        tp = 0;
     if (janas_m_exp_tracing())
         ex_setup += now() - t_enter;
     EX_T(ex_t1, janas_m_products(m, janas_m_gpu(m, 1), t1, n1));
+    if (tp && n1b) {
+        EX_T(ex_t1, janas_m_products(m, janas_m_gpu(m, 1), t1b, n1b));
+        for (uint32_t r = 0; r < n_runs; r++)
+            for (uint32_t g = runs[r].a; g < runs[r].b; g++)
+                for (uint32_t j = 0; j < ff; j++) {
+                    m->gate[(size_t)g * ff + j] += m->gate2[(size_t)g * ff + j];
+                    m->up[(size_t)g * ff + j] += m->up2[(size_t)g * ff + j];
+                }
+    }
     /* LookAtMyQuant's gate and up, one matrix rotated back as a whole:
        up its second half (lamq.h) */
     for (uint32_t r = 0; r < n_runs; r++)
@@ -495,6 +529,13 @@ static void run_experts(struct janas_llm_model *m,
     EX_T(ex_t2, janas_m_neuron_down(m, nr, nn));
     if (n2)
         EX_T(ex_t2, janas_m_products(m, janas_m_gpu(m, 1), t2, n2));
+    if (tp && n2b) {
+        EX_T(ex_t2, janas_m_products(m, janas_m_gpu(m, 1), t2b, n2b));
+        for (uint32_t r = 0; r < n_runs; r++)
+            for (uint32_t g = runs[r].a; g < runs[r].b; g++)
+                for (uint32_t j = 0; j < dm; j++)
+                    m->dout[(size_t)g * dm + j] += m->dout2[(size_t)g * dm + j];
+    }
     /* the Ana-Net probe: neurons kept at fewer bits, their down corrected */
     for (uint32_t r = 0; m->ana_level && r < n_runs; r++)
         janas_m_ana_grade(m, runs[r].base[2] + runs[r].mx[2].offset,
@@ -877,6 +918,7 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
        and a sum there, brought up and added to x at the end */
     m->moe_w = dm;
     m->moe_xq = m->xq;
+    m->moe_xq2 = m->xq2;
     m->moe_out = m->x;
     if (ly->lat_down) {
         uint32_t L = m->moe_lat;
@@ -894,6 +936,7 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
         memset(m->lat_acc, 0, (size_t)n * L * sizeof(float));
         m->moe_w = L;
         m->moe_xq = m->latq;
+        m->moe_xq2 = NULL;
         m->moe_out = m->lat_acc;
     }
     uint32_t np = n * k;
@@ -1083,6 +1126,7 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
             m->x[i] += m->xn[i];
         m->moe_w = dm;
         m->moe_xq = m->xq;
+        m->moe_xq2 = m->xq2;
         m->moe_out = m->x;
     }
     m->phase[JANAS_PH_EXPERTS] += now() - t1;

@@ -356,7 +356,7 @@ struct janas_llm_model {
     /* the layer's scale of each expert's gate and up, for the moe_block
        call under way (Inkling's NVFP4 files), or NULL */
     const float *moe_gu_scale;
-    const struct janas_block_q8k *moe_xq;
+    const struct janas_block_q8k *moe_xq, *moe_xq2;
     float *moe_out, *lat, *lat_acc, *sh_h;
     struct janas_block_q8k *latq, *sh_hq;
     uint32_t sh_ff;
@@ -567,7 +567,9 @@ struct janas_llm_model {
     size_t npart_len;
     uint8_t *nskipq;
     uint32_t *ntok_first, *ntok_fill, *ntok_list;
-    struct janas_block_q8k *xg, *hq;
+    struct janas_block_q8k *xg, *hq, *xq2, *xg2, *hq2;
+    float *gate2, *up2, *dout2;
+    int precise_2pass;
     uint32_t k_use; /* experts used per token, at most k (see set_experts) */
     int exp_level;  /* planes of the experts' down matrix read: 1, 2 or 3 */
     int exp_planes; /* some layer keeps its down matrix in planes */
@@ -992,6 +994,7 @@ void janas_m_hd_quantize(struct janas_llm_model *m, float *x, size_t xs,
                          const float *gate, size_t gs,
                          struct janas_block_q8k *y, size_t ys, uint32_t n,
                          uint32_t nvec, int perm, int det);
+int janas_m_precise_2pass(const struct janas_llm_model *m);
 void janas_m_norm_quant(struct janas_llm_model *m, const float *w,
                         uint32_t first, uint32_t n);
 void janas_m_residual(struct janas_llm_model *m, uint32_t n);

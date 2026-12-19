@@ -1487,6 +1487,20 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
     }
     m->xq = malloc(B * dm / JANAS_QK * sizeof(*m->xq));
+    const char *p2 = getenv("JANAS_PRECISE_2PASS"), *cp = getenv("JANAS_CHUNK_PREFILL");
+    m->precise_2pass = p2 ? atoi(p2) > 0 : (cp && atoi(cp) > 0);
+    if (m->precise_2pass) {
+        m->xq2 = malloc(B * dm / JANAS_QK * sizeof(*m->xq2));
+        m->gate2 = out_alloc(m, P * ff * sizeof(float));
+        m->up2 = out_alloc(m, P * ff * sizeof(float));
+        m->dout2 = out_alloc(m, P * dm * sizeof(float));
+        m->xg2 = malloc(P * dm / JANAS_QK * sizeof(*m->xg2));
+        m->hq2 = malloc(P * ff / JANAS_QK * sizeof(*m->hq2));
+        if (!m->xq2 || !m->gate2 || !m->up2 || !m->dout2 || !m->xg2 || !m->hq2) {
+            snprintf(err, err_len, "out of memory for precise two-pass buffers");
+            goto fail;
+        }
+    }
     m->attq = malloc(B * inner / JANAS_QK * sizeof(*m->attq));
     m->pair_tok = malloc(P * sizeof(uint32_t));
     m->pair_exp = malloc(P * sizeof(uint32_t));
@@ -2131,6 +2145,9 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->count);
     free(m->xg);
     free(m->hq);
+    free(m->xq2);
+    free(m->xg2);
+    free(m->hq2);
     free(m->tok_first);
     free(m->part_row0);
     free(m->part_tok);

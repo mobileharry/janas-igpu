@@ -61,6 +61,11 @@ struct janas_pool *janas_llm_model_compute(struct janas_llm_model *m)
     return m->compute;
 }
 
+int janas_m_precise_2pass(const struct janas_llm_model *m)
+{
+    return m->precise_2pass;
+}
+
 void janas_llm_model_phases(const struct janas_llm_model *m,
                             double out[JANAS_PH_COUNT])
 {

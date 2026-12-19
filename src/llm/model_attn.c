@@ -49,6 +49,10 @@ static void norm_quant_tok(struct janas_llm_model *m, const float *w,
     if (m->hd.block && !m->hd_off) /* rotated: xn stays (beta, alpha) */
         janas_hadamard_quantize(&m->hd, m->xn + (size_t)j * dm,
                                 m->xq + j * (dm / JANAS_QK), dm, 0, 0);
+    else if (m->precise_2pass && m->xq2)
+        janas_q8k_quantize2(m->xn + (size_t)j * dm,
+                            m->xq + j * (dm / JANAS_QK),
+                            m->xq2 + j * (dm / JANAS_QK), dm, 0);
     else
         janas_q8k_quantize(m->xn + (size_t)j * dm, m->xq + j * (dm / JANAS_QK),
                            dm);

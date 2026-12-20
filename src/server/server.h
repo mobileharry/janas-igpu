@@ -105,6 +105,10 @@ enum job_kind { JOB_CHAT, JOB_TEXT, JOB_COUNT, JOB_EMBED };
    --reasoning-budget), into p. */
 void srv_reasoning_default(const struct srv_config *cfg,
                            struct janas_llm_chat_params *p);
+struct srv_job;
+/* --think-force: force the request's reasoning on or off, rewriting its
+   template vars when off so reasoning_effort cannot turn it back on. */
+void srv_reasoning_force(struct srv_job *j, int on);
 
 /* A message of a chat request, with the tool calls of an assistant's. */
 /* A picture of a message (images.c): its reference as the request gave it

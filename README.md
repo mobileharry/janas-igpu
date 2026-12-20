@@ -1,5 +1,7 @@
 # Janas
 
+> **Fork notice — `janas-igpu`.** This is an unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream commit `e4dd00d` (Release 2026-12-16, corrected). It is maintained by [iamharry](https://gitee.com/iamharry) and focuses on Qwen4-35B-A3B (`qwen4exp`) GPU chunk prefill and expert-cache memory experiments on Intel Core Ultra 7 155H / Arc iGPU. The current milestone is tag `r26-c3-13g` at commit `82c940f` on branch `feat/qwen4exp-chunk-prefill`. See [FORK.md](FORK.md) for scope, changes, tested settings, results and limitations. The upstream README below is kept unchanged apart from this notice; licence and attribution remain GPL-3.0-or-later.
+
 [![Platform: Linux and Windows on x86-64 and ARM64 | macOS on Apple Silicon](https://img.shields.io/badge/platform-Linux%20%26%20Windows%20x86--64%2FARM64%20%7C%20macOS%20Apple%20Silicon-lightgrey.svg)]() [![LinkedIn](https://img.shields.io/badge/LinkedIn-Maurizio%20Cammalleri-0077B5?logo=linkedin)](https://www.linkedin.com/in/maurizio-cammalleri-80a89a11/) [![Substack](https://img.shields.io/badge/Substack-Maurizio%20Cammalleri-FF6719?logo=substack)](https://cammalleri.substack.com/)
 
 <p align="center">

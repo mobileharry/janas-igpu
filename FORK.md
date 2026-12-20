@@ -2,7 +2,7 @@
 
 ## What this repository is
 
-`janas-igpu` is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. It is maintained by [iamharry](https://gitee.com/iamharry) and targets Intel integrated GPUs, principally the Intel Core Ultra 7 155H with Arc Graphics (Meteor Lake, 32 GB shared memory) running Qwen4-35B-A3B (`qwen4exp`).
+`janas-igpu` is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. It is maintained by [Harry Chen](https://gitee.com/iamharry) and targets Intel integrated GPUs, principally the Intel Core Ultra 7 155H with Arc Graphics (Meteor Lake, 32 GB shared memory) running Qwen4-35B-A3B (`qwen4exp`).
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Fork repository: <https://gitee.com/iamharry/janas-igpu>
@@ -65,4 +65,4 @@ janas-server qwen4-35b-a3b-gq4km.jns --ctx 32768 --cache 13 --mtp qwen4-35b-a3b-
 
 ## Licence and attribution
 
-Janas is Copyright © 2026 Maurizio "camauri" Cammalleri and is licensed under the GNU General Public License, version 3 or later. This fork keeps the upstream `LICENSE`, source SPDX headers and third-party licence notices; modifications are by iamharry under the same licence. See upstream [LICENSE](LICENSE) and [README.md](README.md).
+Janas is Copyright © 2026 Maurizio "camauri" Cammalleri and is licensed under the GNU General Public License, version 3 or later. This fork keeps the upstream `LICENSE`, source SPDX headers and third-party licence notices; modifications are by Harry Chen under the same licence. See upstream [LICENSE](LICENSE) and [README.md](README.md).

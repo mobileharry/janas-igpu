@@ -127,6 +127,7 @@ struct janas_gpu_tok_model {
     const struct janas_gpu_tok_layer *layers;
     const float *out_norm;
     struct janas_matvec_task output;
+    int cpu_head; /* the output head is computed on the CPU after the pass */
     /* for blocks of more than one token, where layers and output hold the
        GPU's single-vector copies (JANAS_GPU_REPACK): the weights as they
        are; NULL: layers and output */
@@ -270,6 +271,11 @@ uint32_t janas_gt_tok_block(void);
 struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
                                            const struct janas_gpu_tok_model *md,
                                            char *err, size_t err_len);
+/* the same, with a block size (0: janas_gt_tok_block) for an allocation
+   that has to step down */
+struct janas_gpu_tok *janas_gpu_tok_create_block(
+    struct janas_gpu *g, const struct janas_gpu_tok_model *md, uint32_t nb,
+    char *err, size_t err_len);
 void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t);
 /* What the whole token did on the card, for a report, into buf (len
    bytes, one line a fact, each ending in a newline): the tier of experts

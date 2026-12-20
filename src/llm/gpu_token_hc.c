@@ -165,7 +165,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                 janas_g_push_addr(pi.y, B + t->o_inj);
                 janas_gt_bind(g, bound, t->p_inj);
                 janas_gt_push(g, &pi, sizeof(pi));
-                g->vkCmdDispatch(g->cb, 1, (n + 63) / 64, 1);
+                g->vkCmdDispatch(g->cb, 1, (n + 31) / 32, 1);
                 dj = 1;
             }
             if (!dj)

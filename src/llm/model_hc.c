@@ -320,6 +320,8 @@ void janas_m_hc_seq_free(struct janas_seq *s)
     s->ng_hist = NULL;
 }
 
+static int precise_mix_f32(void);
+
 int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
 {
     size_t B = m->blk, hd = (size_t)m->hc_n * m->d_model;
@@ -332,16 +334,24 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     m->hc_gate = janas_m_out_alloc(m, B * hd * sizeof(float));
     m->hc_inj = janas_m_out_alloc(m, B * m->hc_n * sizeof(float));
     m->hc_q = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q));
-    m->hc_q2 = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q2));
-    m->hc_tmp = janas_m_out_alloc(m, (size_t)B * hd * sizeof(float));
+    if (precise_mix_f32()) {
+        m->hc_q2 = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q2));
+        m->hc_tmp = janas_m_out_alloc(m, (size_t)B * hd * sizeof(float));
+        if (!m->hc_q2 || !m->hc_tmp) {
+            snprintf(err, err_len, "out of memory");
+            return -1;
+        }
+    }
     if (!m->hc_res || !m->hc_xn || !m->hc_lo || !m->hc_gate || !m->hc_inj ||
-        !m->hc_q || !m->hc_q2 || !m->hc_tmp) {
+        !m->hc_q) {
         snprintf(err, err_len, "out of memory");
         return -1;
     }
     if (m->ng_layer < m->n_layer) {
         size_t dm = m->d_model, hist = (size_t)(m->ng_kernel - 1) * m->ng_len;
-        m->ng_cap = (uint32_t)(B + hist + m->ng_len);
+        /* the GPU prompt path calls ng_begin for a whole gpu_blk block */
+        size_t G = m->gpu_blk > B ? m->gpu_blk : B;
+        m->ng_cap = (uint32_t)(G + hist + m->ng_len);
         size_t rb =
             m->ngl ? 2 * m->ng_dim + 64
                    : janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
@@ -351,8 +361,9 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
             snprintf(err, err_len, "out of memory");
             return -1;
         }
-        /* the embeddings, and at bf16 after them */
-        m->ng_emb = janas_m_out_alloc(m, 2 * B * dm * sizeof(float));
+        /* the embeddings, and at bf16 after them; the GPU path fills
+           G tokens at a time */
+        m->ng_emb = janas_m_out_alloc(m, 2 * G * dm * sizeof(float));
         m->ng_kq = janas_m_out_alloc(m, B * hd * sizeof(float));
         m->ng_val = janas_m_out_alloc(m, B * dm * sizeof(float));
         m->ng_gv = malloc(B * hd * sizeof(float));
@@ -672,6 +683,36 @@ static void hc_combine(struct janas_llm_model *m, uint32_t n)
 void janas_m_hc_head(struct janas_llm_model *m, uint32_t first, uint32_t n)
 {
     hc_mix(m, m->hco_norm, m->hco_down, m->hco_up, NULL, first, n);
+}
+
+int janas_m_cpu_head(struct janas_llm_model *m, const float *hidden,
+                     float *logits)
+{
+    if (!m || !m->hc_n || !m->output || !hidden || !logits)
+        return -1;
+    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    memcpy(m->hc_res, hidden, hd * sizeof(float));
+    double td = now();
+    janas_m_hc_head(m, 0, 1);
+    struct janas_matvec_task to = {.type = (int)m->output->type,
+                                   .w = data(m, m->output),
+                                   .x = m->xq,
+                                   .y = logits,
+                                   .rows = m->n_vocab,
+                                   .cols = dm,
+                                   .n_vec = 1};
+    int go = m->gpu_off, nu = m->npu_use;
+    m->gpu_off = 1;
+    m->npu_use = 0;
+    janas_m_products(m, NULL, &to, 1);
+    m->gpu_off = go;
+    m->npu_use = nu;
+    if (m->softcap > 0.0f && !m->vs_n)
+        for (uint32_t i = 0; i < m->n_vocab; i++)
+            logits[i] =
+                m->softcap * tanhf(logits[i] / m->softcap);
+    m->phase[JANAS_PH_OUTPUT] += now() - td;
+    return 0;
 }
 
 /* ------------------------------------------------------- the MTP block */

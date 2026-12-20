@@ -608,16 +608,38 @@ static int build_mtp(struct janas_llm_model *m, char *err, size_t len)
     mm->cap = m->kv_cap[ly->slot];
     /* its own expert cache's arena where the GPU reads the main one in
        place: imported once, as m_arena_to_gpu does the main one */
-    if (m->mtp_own_cache && m->mtp_cache && janas_gpu_shares_host(m->gpu) &&
-        !getenv("JANAS_GPU_ALLOC")) {
-        uint64_t ab = 0;
-        const uint8_t *a = janas_expert_cache_arena(m->mtp_cache, &ab);
-        size_t ib = (size_t)(ab / 4096 * 4096);
-        if (!a || !ib || ((uintptr_t)a & 4095) ||
-            janas_gpu_import(m->gpu, a, ib) != 0)
-            return 0;
+    m->gtok_mtp_arena = 0;
+    {
+        const char *ma = getenv("JANAS_GPU_MTP_ARENA");
+        /* the draft path's experts on the GPU, as production: the arena
+           fits beside the 13 GiB cache and the token's buffers, and its
+           absence slowed decode on the prompts where MTP drafts pay */
+        int want_arena = !ma || atoi(ma) != 0;
+        if (m->mtp_own_cache && m->mtp_cache && janas_gpu_shares_host(m->gpu) &&
+            !getenv("JANAS_GPU_ALLOC")) {
+            if (want_arena) {
+                uint64_t ab = 0;
+                const uint8_t *a = janas_expert_cache_arena(m->mtp_cache, &ab);
+                size_t ib = (size_t)(ab / 4096 * 4096);
+                if (a && ib && !((uintptr_t)a & 4095) &&
+                    janas_gpu_import(m->gpu, a, ib) == 0)
+                    m->gtok_mtp_arena = 1;
+                else if (getenv("JANAS_GPU_VERBOSE"))
+                    fprintf(stderr,
+                            "gpu mtp arena: not imported, the draft path "
+                            "stays on the CPU\n");
+            } else if (getenv("JANAS_GPU_VERBOSE")) {
+                uint64_t ab = 0;
+                (void)janas_expert_cache_arena(m->mtp_cache, &ab);
+                fprintf(stderr,
+                        "gpu mtp arena: skipped (%.2f GB, prompt KV only; "
+                        "JANAS_GPU_MTP_ARENA=0 disables the import)\n",
+                        (double)ab / 1e9);
+            }
+        }
     }
-    m->gtok_md.has_mtp = 1;
+    if (m->gtok_mtp_arena)
+        m->gtok_md.has_mtp = 1;
     m->gtok_md.mtp_router16 = ly->router16;
     m->gtok_md.mtp_sh_gate = ly->sh_gate;
     m->gtok_mtp_state = 1;
@@ -633,6 +655,8 @@ int janas_m_mtp_gpu_layer(struct janas_llm_model *m, uint32_t n,
     if (n < 64 || m->gtok_mtp_state != 1 || !m->gtok || m->cur != &m->seq0 ||
         !m->gpu || m->gpu_off)
         return 0;
+    if (want && !m->gtok_mtp_arena)
+        return 0; /* no imported MTP arena: drafts stay on the CPU */
     if (n < 1 || pos0 + n > m->gtok_mtp.cap)
         return 0;
     size_t hw = (size_t)m->hc_n * m->d_model, half = m->n_rot / 2;
@@ -1257,6 +1281,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .layers = m->gtok_layers,
         .out_norm = m->a->hc ? NULL : f32(m, m->out_norm),
         .output = task_of(m, m->output, m->n_vocab, dm),
+        .cpu_head = m->gpu_cpu_head,
         .gated_q = m->a->attn_gate,
         .n_rec = m->a->rec ? m->n_rec : 0,
         .ds = m->ds,
@@ -1328,7 +1353,27 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                             "memory\n");
     }
     janas_gpu_tok_destroy(m->gpu, m->gtok);
-    m->gtok = janas_gpu_tok_create(m->gpu, &m->gtok_md, err, len);
+    uint32_t def = janas_gt_tok_block();
+    static const uint32_t step[] = {0, 512, 256};
+    for (size_t i = 0; i < sizeof step / sizeof *step; i++) {
+        uint32_t nb = step[i] ? step[i] : def;
+        if (i && nb >= def)
+            continue;
+        m->gtok = janas_gpu_tok_create_block(m->gpu, &m->gtok_md, nb, err, len);
+        if (m->gtok) {
+            if (i && getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "gpu token: buffer allocated with nb %u (stepped "
+                        "down from %u)\n",
+                        nb, def);
+            break;
+        }
+        if (i + 1 < sizeof step / sizeof *step && getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr,
+                    "gpu token: buffer failed with nb %u: %s; trying a "
+                    "smaller block\n",
+                    nb, err);
+    }
     m->gtok_loads = janas_expert_cache_loads(m->cache);
     return m->gtok ? 0 : -1;
 }
@@ -1397,6 +1442,11 @@ static int whole_ready(struct janas_llm_model *m, uint32_t pos, uint32_t n)
         return quiet_no("it failed or was refused before");
     if (m->a->ds4 || m->a->ink)
         return -1;
+    /* the arena and the token's buffers before the path is chosen, so the
+       first prompt that qualifies is not refused for not being on the GPU
+       yet and sent to the CPU whole */
+    if (m->gpu && !m->gpu_off && m->arena_gpu == 0)
+        janas_m_arena_to_gpu(m);
     /* an EAGLE-3 head reads layers' inputs on the CPU's layer loop */
     if (m->eg)
         return quiet_no("an EAGLE-3 head reads its layers on the CPU");
@@ -1567,12 +1617,13 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
     }
     if ((m->hc_n && !hc_group) || m->ple_dim || m->a->swa)
         return 2;
-    /* the pieces block by block would have: the CPU's blocks of m->blk,
-       each in pieces as long as the GPU takes them (janas_m_gpu_token) */
+    /* the pieces the GPU takes: its own chunk (gpu_blk), each in pieces
+       as long as the token buffer allows (janas_gpu_tok_block_at) */
     uint32_t pos[JANAS_GT_GROUP_MAX], len[JANAS_GT_GROUP_MAX],
         r0[JANAS_GT_GROUP_MAX], nbk = 0, rows = m->a->rec ? m->d_conv : 1;
-    for (uint32_t c0 = 0; c0 < n; c0 += m->blk) {
-        uint32_t c = n - c0 < m->blk ? n - c0 : m->blk;
+    uint32_t L = m->gpu_blk ? m->gpu_blk : m->blk;
+    for (uint32_t c0 = 0; c0 < n; c0 += L) {
+        uint32_t c = n - c0 < L ? n - c0 : L;
         for (uint32_t j = 0, k; j < c; j += k) {
             uint32_t nb =
                 janas_gpu_tok_block_at(m->gtok, &m->gtok_md, pos0 + c0 + j);
@@ -1609,6 +1660,18 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
         if (m->gtok_dev)
             m->gtok_where = JANAS_GT_HOST;
         return rc;
+    }
+    if (m->gpu_cpu_head && logits) {
+        size_t hw = m->hc_n ? m->hc_n : 1;
+        if (!hid ||
+            janas_m_cpu_head(m, hid + (size_t)(n - 1) * hw * m->d_model,
+                             logits) != 0) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "gpu group: CPU output head failed at position %u\n",
+                        pos0);
+            return -1;
+        }
     }
     if (m->gtok_dev)
         m->gtok_where = JANAS_GT_DEV;

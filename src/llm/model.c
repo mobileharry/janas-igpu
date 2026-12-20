@@ -1138,12 +1138,14 @@ static int gpu_group(struct janas_llm_model *m, const int32_t *tokens,
                      int (*cb)(void *ctx, uint32_t row0, uint32_t nb),
                      void *ctx)
 {
+    /* MTP buffers and janas_llm_mtp_forward follow m->blk; the GPU pieces
+       keep their own gpu_blk in janas_m_gpu_group */
     uint32_t dm = m->d_model, L = m->blk;
     size_t hw = m->hc_n ? m->hc_n : 1;
     if (m->hc_n && hc_layer_major_on())
         return 1;
     float *H = NULL;
-    if (m->mtp || m->asst) {
+    if (m->mtp || m->asst || m->gpu_cpu_head) {
         if (!(H = malloc(sizeof(float) * n * hw * dm)))
             return 1;
     }

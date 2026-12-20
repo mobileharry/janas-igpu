@@ -2185,6 +2185,8 @@ int janas_gpu_import(struct janas_gpu *g, const void *p, size_t bytes)
     rg->coherent = 1;
     rg->host_shared = 1;
     g->n_reg++;
+    if (g->verbose)
+        fprintf(stderr, "gpu import: %.2f MB at %p\n", bytes / 1e6, p);
     return 0;
 }
 

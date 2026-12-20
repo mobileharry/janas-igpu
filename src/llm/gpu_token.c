@@ -458,7 +458,7 @@ static int check_model(const struct janas_gpu *g,
                         "a norm or the KV cache out of the GPU's "
                         "reach");
     }
-    if (!janas_gpu_can(g, &md->output) ||
+    if ((!md->cpu_head && !janas_gpu_can(g, &md->output)) ||
         (!md->hc && !janas_gt_addr_of(g, md->out_norm, md->dm * 4)))
         return fail(err, len, "the output head out of the GPU's reach");
     if (md->hc && check_hc(g, md, err, len) != 0)
@@ -498,9 +498,10 @@ static int make_buf(struct janas_gpu *g, struct janas_gpu_tok *t, size_t bytes)
     return 0;
 }
 
-struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
-                                           const struct janas_gpu_tok_model *md,
-                                           char *err, size_t err_len)
+static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
+                                        const struct janas_gpu_tok_model *md,
+                                        uint32_t force_nb, char *err,
+                                        size_t err_len)
 {
     if (g->cuda) {
         snprintf(err, err_len, "the whole token is not on CUDA yet");
@@ -537,7 +538,7 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
         t->ix_ls = md->ix_top + r;
     }
     size_t full = (size_t)md->n_head * t->nch * (md->hd + 2);
-    t->nb = janas_gt_tok_block();
+    t->nb = force_nb ? force_nb : janas_gt_tok_block();
     {
         const char *lr = getenv("JANAS_GPU_LOGITS_ROWS");
         long rows = lr ? atol(lr) : 1;
@@ -979,6 +980,20 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     return t;
 }
 
+struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
+                                           const struct janas_gpu_tok_model *md,
+                                           char *err, size_t err_len)
+{
+    return tok_create(g, md, 0, err, err_len);
+}
+
+struct janas_gpu_tok *janas_gpu_tok_create_block(
+    struct janas_gpu *g, const struct janas_gpu_tok_model *md, uint32_t nb,
+    char *err, size_t err_len)
+{
+    return tok_create(g, md, nb, err, err_len);
+}
+
 /* snprintf at the end of buf */
 static void add(char *buf, size_t len, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
@@ -1272,7 +1287,7 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         /* the streams themselves are the hidden states (an MTP block's
            input): run copies them from o_res */
         (void)hid;
-        if (first < n) {
+        if (first < n && !md->cpu_head) {
             janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n);
             if (janas_gt_rec_product(g, t, bound, output,
                                      (size_t)first * (md->dm / JANAS_QK) * 320,
@@ -1874,7 +1889,7 @@ static int grp_out(void *c, uint32_t b)
     struct janas_gpu_tok *t = q->t;
     void (*in)(struct janas_gpu *, struct janas_gpu_tok *, size_t, size_t,
                int) = t->local ? janas_gt_mirror_cache : janas_gt_sync_range;
-    if (b + 1 == q->nbk) {
+    if (b + 1 == q->nbk && !q->md->cpu_head && q->logits) {
         size_t lb = (size_t)q->md->n_vocab * 4;
         in(q->g, t, t->o_logits, lb, 0);
         memcpy(q->logits, t->buf.map + t->o_logits, lb);
@@ -2130,6 +2145,14 @@ struct janas_gpu_tok *janas_gpu_tok_create(struct janas_gpu *g,
     (void)md;
     snprintf(err, err_len, "no GPU in this build");
     return NULL;
+}
+
+struct janas_gpu_tok *janas_gpu_tok_create_block(
+    struct janas_gpu *g, const struct janas_gpu_tok_model *md, uint32_t nb,
+    char *err, size_t err_len)
+{
+    (void)nb;
+    return janas_gpu_tok_create(g, md, err, err_len);
 }
 
 void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)

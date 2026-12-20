@@ -404,21 +404,18 @@ int janas_gt_arena_layer_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
     const struct janas_gpu_tok_layer *ly = &md->layers[l];
     if (ne > GPLAN_MAX_EXPERTS || !md->fetch || !t->p_pl)
         return -1;
+    /* the tables in host-cached memory the GPU reads in place: a layer's
+       row is written before its segment is submitted, no copy each layer */
     if (!t->at.buf) {
-        if (janas_g_make_local(g, &t->at, (size_t)md->n_layer * ne * 48) != 0) {
+        if (janas_g_make_stage(g, &t->at, (size_t)md->n_layer * ne * 48,
+                               1) != 0) {
             if (getenv("JANAS_GPU_VERBOSE"))
                 fprintf(stderr, "gpu arena layer fill: at alloc failed\n");
             return -1;
         }
     }
     size_t need = (size_t)ne * 48;
-    if (!t->up.buf) {
-        if (janas_g_make_stage(g, &t->up, need, 1) != 0) {
-            if (getenv("JANAS_GPU_VERBOSE"))
-                fprintf(stderr, "gpu arena layer fill: up alloc failed\n");
-            return -1;
-        }
-    } else if (t->up.bytes < need)
+    if (t->at.bytes < (size_t)md->n_layer * need)
         return -1;
     uint32_t ids[GPLAN_MAX_EXPERTS], nu = 0;
     for (uint32_t e = 0; e < ne; e++)
@@ -434,7 +431,8 @@ int janas_gt_arena_layer_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
            db = (size_t)md->dm * janas_qtype_row_bytes(ly->down.type, md->eff) +
                 4,
            pb = (size_t)md->dm * nbf * JANAS_Q6KP_PLANE;
-    uint32_t *w = (uint32_t *)t->up.map;
+    size_t at_off = (size_t)l * ne * 48;
+    uint32_t *w = (uint32_t *)(t->at.map + at_off);
     memset(w, 0, need);
     for (uint32_t i = 0; i < nu; i++) {
         uint32_t e = ids[i];
@@ -458,18 +456,12 @@ int janas_gt_arena_layer_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
         en[10] = en[11] = 0;
         (void)nbd;
     }
-    if (!t->up.coherent) {
+    if (!t->at.coherent) {
         VkMappedMemoryRange mr = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-                                  .memory = t->up.mem,
-                                  .offset = 0,
-                                  .size = VK_WHOLE_SIZE};
+                                  .memory = t->at.mem,
+                                  .offset = at_off,
+                                  .size = need};
         g->vkFlushMappedMemoryRanges(g->dev, 1, &mr);
-    }
-    if (janas_g_copy(g, t->up.buf, 0, t->at.buf, (VkDeviceSize)l * ne * 48,
-                     need) != 0) {
-        if (getenv("JANAS_GPU_VERBOSE"))
-            fprintf(stderr, "gpu arena layer fill: copy failed layer %u\n", l);
-        return -1;
     }
     t->tier_loads += nu;
     return 0;
@@ -991,14 +983,19 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (t->layer_plan) {
             /* the layer's experts as the pass before chose them (the
                router's choice of this one is known only once it runs) */
-            if (md->prefetch && t->lp_prev && s < md->n_layer) {
-                const uint8_t *m = t->lp_prev + (size_t)s * 64u;
+            if (md->prefetch && s < md->n_layer) {
+                const uint8_t *m =
+                    t->lp_prev ? t->lp_prev + (size_t)s * 64u : NULL;
                 uint32_t want[GPLAN_MAX_EXPERTS], nw = 0;
-                for (uint32_t e = 0; e < md->n_expert; e++)
+                for (uint32_t e = 0; m && e < md->n_expert; e++)
                     if (m[e >> 3] & (1u << (e & 7)))
                         want[nw++] = e;
                 if (nw)
                     md->prefetch(md->ctx, s, want, nw);
+                else /* first group: no hot mask yet, read the layer's
+                        missing experts (the cache skips resident slots and
+                        limits an ahead read to an eighth of its slots) */
+                    md->prefetch(md->ctx, s, NULL, 0);
             }
         } else {
             /* those the card's tier does not hold: the ones it holds were

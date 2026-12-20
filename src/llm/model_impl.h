@@ -199,6 +199,10 @@ struct janas_llm_model {
        model_hc.c), kept out of the GPU's imports, which would pin its
        untouched pages (28.8 GB on Qwen3.8-Flash-Next) */
     uint64_t res_hole[2];
+    uint8_t *resident_hi; /* split resident: bytes after res_hole[1] */
+    void *resident_map; /* VirtualAlloc base of resident, or NULL */
+    void *resident_map_hi; /* VirtualAlloc base of resident_hi, or NULL */
+    int resident_valloc; /* the VirtualAlloc bases own resident */
     int ple_ram; /* that table read into memory all the same (ple_ram) */
     struct janas_pool *compute, *io;
     int own_compute; /* zero when the pool came from the caller */
@@ -382,6 +386,7 @@ struct janas_llm_model {
     struct janas_gpu_tok_model gtok_mtp;
     struct janas_gpu_tok_layer gtok_mtp_layer;
     int gtok_mtp_state; /* 1 taken, 0 not */
+    int gtok_mtp_arena; /* the MTP expert arena is imported into the GPU */
     struct janas_gpu_tok_layer *gtok_layers;
     struct janas_gpu_tok_layer *gblk_layers; /* the weights as they are,
                                                  with a GPU copy */
@@ -434,6 +439,8 @@ struct janas_llm_model {
      * read once for many tokens; attention takes it 64 at a time
      */
     uint32_t blk;
+    uint32_t gpu_blk; /* GPU chunk size; 0: same as blk */
+    int gpu_cpu_head; /* the GPU prompt path leaves the output head to CPU */
     uint32_t *tok_first, *tok_fill, *tok_list; /* moe_block's per token rows */
     float *x, *xn, *q, *kk, *vv, *q2, *kk2, *vv2, *att, *router, *rope_cos,
         *rope_sin;
@@ -703,13 +710,21 @@ static inline double now(void)
 }
 
 /* The bytes of a resident tensor, from the main file or the MTP file. */
+static inline const uint8_t *resident_at(const struct janas_llm_model *m,
+                                         uint64_t off)
+{
+    if (m->resident_hi && off >= m->res_hole[1])
+        return m->resident_hi + (off - m->res_hole[1]);
+    return m->resident + off;
+}
+
 static inline const void *data(const struct janas_llm_model *m,
                                const struct janas_jns_tensor *t)
 {
     if (m->mtp_res && t >= m->mtp_j.tensors &&
         t < m->mtp_j.tensors + m->mtp_j.h.n_tensor)
         return m->mtp_res + (t->offset - m->mtp_j.h.resident_offset);
-    return m->resident + (t->offset - m->j.h.resident_offset);
+    return resident_at(m, t->offset - m->j.h.resident_offset);
 }
 
 static inline const float *f32(const struct janas_llm_model *m,
@@ -1106,6 +1121,10 @@ void janas_m_hc_start(struct janas_llm_model *m, uint32_t n);
 int janas_m_hc_layer(struct janas_llm_model *m, uint32_t l,
                      const int32_t *tokens, uint32_t n, uint32_t pos0);
 void janas_m_hc_head(struct janas_llm_model *m, uint32_t first, uint32_t n);
+/* The output head from one token's streams on the CPU (no GPU import of
+   output.weight needed): 0, or -1 failed. */
+int janas_m_cpu_head(struct janas_llm_model *m, const float *hidden,
+                     float *logits);
 /* The n-gram embeddings of the layer that has them added to the streams in
    m->hc_res, for n tokens from pos0 (tokens theirs). 0, or -1. */
 int janas_m_hc_ng(struct janas_llm_model *m, const struct layer *ly,

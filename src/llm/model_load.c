@@ -8,6 +8,12 @@
 #include "common/io_chunk.h"
 #include "model.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include "janas/llm.h" /* JANAS_LLM_QUALITY_* */
 
 #include <errno.h>
@@ -1155,15 +1161,6 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             (m->resident = janas_gpu_alloc(m->gpu, m->j.h.resident_bytes)))
             m->resident_gpu = 1;
     }
-    /* on 2 MB boundaries: see janas_m_huge_pages */
-    if (!m->resident)
-        m->resident = janas_aligned_alloc(
-            JANAS_HUGE_PAGE, (m->j.h.resident_bytes + JANAS_HUGE_PAGE - 1) /
-                                 JANAS_HUGE_PAGE * JANAS_HUGE_PAGE);
-    if (!m->resident) {
-        snprintf(err, err_len, "out of memory for the resident region");
-        goto fail;
-    }
     /* all of it but the per-layer embeddings' table, read a row at a time
        where it is (model_ple.c, model_hc.c): its pages, never touched, take
        no memory - unless the machine holds it (ple_ram, JANAS_PLE_RAM):
@@ -1180,6 +1177,57 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
             skip_b = skip_a;
         m->res_hole[0] = skip_a, m->res_hole[1] = skip_b;
     }
+    /* on 2 MB boundaries: see janas_m_huge_pages; on Windows a reserved
+       range commits only the two read pieces either side of the table's
+       hole, so the hole is not chargeable private commit */
+    if (!m->resident) {
+        uint64_t ralloc =
+            (m->j.h.resident_bytes + JANAS_HUGE_PAGE - 1) /
+            JANAS_HUGE_PAGE * JANAS_HUGE_PAGE;
+#ifdef _WIN32
+        if (!m->ple_ram && skip_b > skip_a && skip_a < m->j.h.resident_bytes) {
+            uint64_t low = (skip_a + 4095) & ~4095ull;
+            uint64_t high =
+                m->j.h.resident_bytes > skip_b
+                    ? ((m->j.h.resident_bytes - skip_b + 4095) & ~4095ull)
+                    : 0;
+            uint8_t *lo = low ? (uint8_t *)VirtualAlloc(
+                                    NULL, (SIZE_T)low,
+                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                              : NULL;
+            uint8_t *hi = high ? (uint8_t *)VirtualAlloc(
+                                     NULL, (SIZE_T)high,
+                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                               : NULL;
+            if (lo && (hi || !high)) {
+                m->resident = lo;
+                m->resident_hi = hi;
+                m->resident_map = lo;
+                m->resident_map_hi = hi;
+                m->resident_valloc = 1;
+            } else {
+                if (lo)
+                    VirtualFree(lo, 0, MEM_RELEASE);
+                if (hi)
+                    VirtualFree(hi, 0, MEM_RELEASE);
+            }
+        }
+#endif
+        if (!m->resident)
+            m->resident = janas_aligned_alloc(JANAS_HUGE_PAGE, (size_t)ralloc);
+    }
+    if (!m->resident) {
+        snprintf(err, err_len, "out of memory for the resident region");
+        goto fail;
+    }
+    if (getenv("JANAS_GPU_VERBOSE") && m->res_hole[1] > m->res_hole[0])
+        fprintf(stderr,
+                "resident: %.2f GiB, PLE hole %.2f GiB (%s)\n",
+                (double)m->j.h.resident_bytes / 1e9,
+                (double)(m->res_hole[1] - m->res_hole[0]) / 1e9,
+                m->ple_ram ? "in memory"
+                           : m->resident_valloc ? "reserved not committed"
+                                                : "allocated");
     for (uint64_t done = 0; done < m->j.h.resident_bytes;) {
         if (done == skip_a && skip_b > skip_a && !m->ple_ram) {
             done = skip_b;
@@ -1187,7 +1235,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
         uint64_t end =
             done < skip_a && !m->ple_ram ? skip_a : m->j.h.resident_bytes;
-        if (janas_jns_pread(&m->j, m->resident + done, (size_t)(end - done),
+        if (janas_jns_pread(&m->j, (void *)resident_at(m, done),
+                            (size_t)(end - done),
                             m->j.h.resident_offset + done) != 0) {
             snprintf(err, err_len, "cannot read the resident region");
             goto fail;
@@ -1341,6 +1390,29 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->rope_freqs = rf ? f32(m, rf) : NULL;
     }
     m->blk = janas_llm_prefill_block(&m->j, o ? o->min_block : 0);
+    m->gpu_blk = m->blk;
+    {
+        const char *cp = getenv("JANAS_CHUNK_PREFILL");
+        if (cp && atoi(cp) > 0) {
+            const char *cs = getenv("JANAS_CHUNK_SIZE");
+            long gb = cs ? atol(cs) : 1024;
+            if (gb < 256)
+                gb = 256;
+            if (gb > 1024)
+                gb = 1024;
+            gb += gb & 1;
+            m->gpu_blk = (uint32_t)gb;
+            /* the CPU's old prefill scratch serves decode and drafts only;
+               the GPU chunk keeps its own block (gpu_blk) */
+            uint32_t cpu = JANAS_LLM_MAX_BLOCK;
+            if (o && o->min_block > cpu)
+                cpu = o->min_block;
+            if (m->blk > cpu)
+                m->blk = cpu;
+            const char *ch = getenv("JANAS_GPU_CPU_HEAD");
+            m->gpu_cpu_head = !ch || atoi(ch) != 0;
+        }
+    }
     /* the sliding-window layers keep a ring of positions, not the whole
        context: the window and a prefill block (JANAS_SWA_RING=0 keeps
        every position, as the full layers do) */
@@ -1453,8 +1525,13 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->ff_buf = (m->ff_buf + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     ff = m->ff_buf;
     size_t B = m->blk, P = B * (m->k + 1);
+    /* buffers the GPU prompt path fills on the host per GPU block */
+    size_t G = m->gpu_blk > B ? m->gpu_blk : B;
     size_t inner = m->d_inner > qd ? m->d_inner : qd;
     size_t bigw = m->qkvz_dim > 2 * qd ? m->qkvz_dim : 2 * qd;
+    const char *p2 = getenv("JANAS_PRECISE_2PASS");
+    /* asked for only: the CPU path keeps the production single pass */
+    m->precise_2pass = p2 && atoi(p2) > 0;
     m->x = out_alloc(m, B * dm * sizeof(float)); /* the GPU reads it */
     m->xn = out_alloc(m, B * dm * sizeof(float));
     m->q = out_alloc(m, B * qd * sizeof(float));
@@ -1472,11 +1549,11 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     }
     m->att = malloc(B * inner * sizeof(float));
     m->router = malloc(B * m->n_expert * sizeof(float));
-    m->rope_cos = malloc(B * m->n_rot / 2 * sizeof(float));
-    m->rope_sin = malloc(B * m->n_rot / 2 * sizeof(float));
+    m->rope_cos = malloc(G * m->n_rot / 2 * sizeof(float));
+    m->rope_sin = malloc(G * m->n_rot / 2 * sizeof(float));
     if (m->a->swa) {
-        m->rope_cos_swa = malloc(B * m->n_rot_swa / 2 * sizeof(float));
-        m->rope_sin_swa = malloc(B * m->n_rot_swa / 2 * sizeof(float));
+        m->rope_cos_swa = malloc(G * m->n_rot_swa / 2 * sizeof(float));
+        m->rope_sin_swa = malloc(G * m->n_rot_swa / 2 * sizeof(float));
         m->xres = malloc(B * dm * sizeof(float));
         m->xbr = malloc(B * dm * sizeof(float));
         if (!m->rope_cos_swa || !m->rope_sin_swa || !m->xres || !m->xbr) {
@@ -1497,9 +1574,6 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
     }
     m->xq = malloc(B * dm / JANAS_QK * sizeof(*m->xq));
-    const char *p2 = getenv("JANAS_PRECISE_2PASS");
-    /* asked for only: the CPU path keeps the production single pass */
-    m->precise_2pass = p2 && atoi(p2) > 0;
     if (m->precise_2pass) {
         m->xq2 = malloc(B * dm / JANAS_QK * sizeof(*m->xq2));
         m->gate2 = out_alloc(m, P * ff * sizeof(float));
@@ -1978,16 +2052,78 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
            flushed out of the CPU's caches before the GPU reads it */
         if (m->resident_gpu)
             janas_gpu_flush(m->gpu, m->resident, m->j.h.resident_bytes);
-        else if (janas_m_huge_pages(m->resident, m->res_hole[1] > 0
-                                                     ? m->res_hole[0]
-                                                     : m->j.h.resident_bytes),
-                 janas_m_huge_pages(m->resident + m->res_hole[1],
-                                    m->res_hole[1] > 0
-                                        ? m->j.h.resident_bytes - m->res_hole[1]
-                                        : 0),
-                 janas_m_gpu_import(m, m->resident, m->j.h.resident_bytes, 0) !=
-                     0)
-            m->gpu_off = 1;
+        else {
+            if (m->resident_hi) {
+                janas_m_huge_pages(m->resident,
+                                   (m->res_hole[0] + 4095) & ~4095ull);
+                janas_m_huge_pages(
+                    m->resident_hi,
+                    (m->j.h.resident_bytes - m->res_hole[1] + 4095) & ~4095ull);
+            } else {
+                janas_m_huge_pages(m->resident,
+                                   m->res_hole[1] > 0 ? m->res_hole[0]
+                                                      : m->j.h.resident_bytes);
+                janas_m_huge_pages(m->resident + m->res_hole[1],
+                                   m->res_hole[1] > 0
+                                       ? m->j.h.resident_bytes - m->res_hole[1]
+                                       : 0);
+            }
+            int rc = janas_m_gpu_import(
+                m, m->resident,
+                m->resident_hi ? m->res_hole[0] : m->j.h.resident_bytes, 0);
+            if (rc == 0 && m->resident_hi) {
+                /* skip tensors the GPU prompt path never reads: the CPU
+                   embeds tokens itself, and with gpu_cpu_head the output
+                   head runs on the CPU */
+                uint64_t ex_off[2], ex_len[2];
+                uint32_t nex = 0;
+                const struct janas_jns_tensor *ts[2];
+                ts[0] = m->tok_embd;
+                ts[1] = m->gpu_cpu_head ? m->output : NULL;
+                for (int i = 0; i < 2; i++) {
+                    const struct janas_jns_tensor *t = ts[i];
+                    if (!t || t->offset < m->j.h.resident_offset)
+                        continue;
+                    uint64_t rel = t->offset - m->j.h.resident_offset;
+                    if (rel < m->res_hole[1])
+                        continue;
+                    ex_off[nex] = rel;
+                    ex_len[nex] = t->bytes;
+                    nex++;
+                }
+                if (nex == 2 && ex_off[1] < ex_off[0]) {
+                    uint64_t a = ex_off[0], b = ex_len[0];
+                    ex_off[0] = ex_off[1];
+                    ex_len[0] = ex_len[1];
+                    ex_off[1] = a;
+                    ex_len[1] = b;
+                }
+                /* merge overlapping or touching ranges */
+                if (nex == 2 && ex_off[0] + ex_len[0] >= ex_off[1]) {
+                    uint64_t e = ex_off[0] + ex_len[0];
+                    if (ex_off[1] + ex_len[1] > e)
+                        e = ex_off[1] + ex_len[1];
+                    ex_len[0] = e - ex_off[0];
+                    nex = 1;
+                }
+                uint64_t at = m->res_hole[1];
+                uint64_t end = m->j.h.resident_bytes;
+                for (uint32_t i = 0; i <= nex && rc == 0; i++) {
+                    uint64_t stop = i < nex ? ex_off[i] : end;
+                    if (stop > end)
+                        stop = end;
+                    if (stop > at) {
+                        uint64_t len = stop - at;
+                        rc = janas_m_gpu_import(
+                            m, (const uint8_t *)resident_at(m, at), len, 0);
+                    }
+                    if (i < nex)
+                        at = ex_off[i] + ex_len[i];
+                }
+            }
+            if (rc != 0)
+                m->gpu_off = 1;
+        }
         if (m->mtp_res && janas_gpu_import(m->gpu, m->mtp_res,
                                            m->mtp_j.h.resident_bytes) != 0)
             m->gpu_off = 1;
@@ -2096,8 +2232,17 @@ void janas_llm_model_free(struct janas_llm_model *m)
     if (m->own_compute)
         janas_pool_destroy(m->compute);
     janas_pool_destroy(m->io);
-    if (!m->resident_gpu)
-        janas_aligned_free(m->resident);
+    if (!m->resident_gpu) {
+#ifdef _WIN32
+        if (m->resident_valloc) {
+            if (m->resident_map)
+                VirtualFree(m->resident_map, 0, MEM_RELEASE);
+            if (m->resident_map_hi)
+                VirtualFree(m->resident_map_hi, 0, MEM_RELEASE);
+        } else
+#endif
+            janas_aligned_free(m->resident);
+    }
     janas_m_hc_free(m);
     janas_m_nh_free(m);
     janas_m_ds4_free(m);
@@ -2441,9 +2586,12 @@ int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
         !(getenv("JANAS_GPU_HUGE") && atoi(getenv("JANAS_GPU_HUGE")) == 0);
     /* the resident region's hole left out (a region after it may start
        up to 2 MB into it, its huge page's boundary) */
-    uint64_t ha = bytes, hb = bytes;
-    if (p == m->resident && m->res_hole[1] > m->res_hole[0])
+    uint64_t ha = bytes, hb = bytes, base_off = 0;
+    if (p == m->resident && !m->resident_hi &&
+        m->res_hole[1] > m->res_hole[0])
         ha = m->res_hole[0], hb = m->res_hole[1];
+    else if (m->resident_hi && p == m->resident_hi)
+        base_off = m->res_hole[1];
     /* the experts' arena in slots of several sizes (expert_cache.h): cut
        where a slot starts, not at a whole number of the largest */
     uint64_t ab = 0;
@@ -2458,7 +2606,7 @@ int janas_m_gpu_import(struct janas_llm_model *m, const uint8_t *p,
         uint64_t lim = at < ha ? ha : bytes;
         uint64_t from, end = janas_m_import_next(at, lim, unit, huge, &from);
         if (!unit && end < lim)
-            end = resident_cut(m, at, end - at);
+            end = resident_cut(m, base_off + at, end - at) - base_off;
         else if (classes && end < lim)
             end = janas_expert_cache_cut(
                 m->cache, at, at + (JANAS_M_REGION_MAX - (at - from)));

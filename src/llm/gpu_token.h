@@ -166,6 +166,10 @@ struct janas_gpu_tok_model {
     uint32_t n_expert, k, eff;
     int (*fetch)(void *ctx, uint32_t layer, const uint32_t *ids, size_t n,
                  const uint8_t **slots);
+    /* the most experts one fetch of a layer may ask for at once (the
+       cache's slots / 2, expert_cache.h fetch_many): a layer whose experts
+       all fit may be planned on the GPU with a table of their addresses */
+    uint32_t fetch_max;
     void (*routed)(void *ctx, uint32_t layer, uint32_t n, uint32_t k,
                    const uint32_t *ids);
     /* the experts just copied into the card's tier, which the cache may
@@ -223,6 +227,13 @@ struct janas_gpu_tok_model {
     float *ng_hist;
     const float *ng_emb;
     float *att_in;
+    /* qwen4exp's MTP block planned on the GPU: its router's weights
+       (f16) and shared expert's gate, an extra PAR slot in the token's
+       buffers; and the block's streams come from eh_proj (streams_in) */
+    int has_mtp, streams_in;
+    const uint16_t *mtp_router16;
+    const float *mtp_sh_gate;
+    uint32_t par_base;
     /* qwen4exp's sparse attention (0 heads: none): the indexer's heads,
        their width, the positions a token keeps past the dense ones and the
        blocks' length; ix_rope the cos and sin (n_rot floats a row) of the
@@ -244,8 +255,11 @@ size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols);
 struct janas_gpu_tok;
 
 /* The most tokens a run takes (janas_gpu_tok_max_block's), and the rows a
-   layer has in att_in. */
-#define JANAS_GPU_TOK_BLOCK 256
+   layer has in att_in: the compile-time ceiling; the chunk prefill path may
+   ask for fewer (janas_gt_tok_block). */
+#define JANAS_GPU_TOK_BLOCK 1024
+/* The runtime block the chunk prefill path asks for (256 without it). */
+uint32_t janas_gt_tok_block(void);
 
 /* The most tokens of the last call a block replays before its own (see
    janas_gpu_tok_run): a chain of drafts is shorter. */
@@ -330,5 +344,24 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                         int (*done)(void *ctx, uint32_t b, const float *hidden),
                         int hidden, void *ctx, uint32_t src, uint32_t dst,
                         uint32_t replay);
+
+/*
+ * qwen4exp's MTP block on the card: the residual streams (n x hc x dm
+ * floats) go in, the block's layer (mmd: one layer, streams_in) runs with
+ * its own KV slot and expert cache, the streams after its combine are
+ * written to hid_out (if set) and the last token's logits (first < n) to
+ * logits. 0 done, -1 failed.
+ */
+/* The most tokens of an MTP piece at pos whose dense attention fits the
+   token's part buffer (at most n). */
+uint32_t janas_gpu_tok_mtp_piece(const struct janas_gpu_tok *t,
+                                 const struct janas_gpu_tok_model *md,
+                                 uint32_t pos, uint32_t n);
+int janas_gpu_tok_mtp(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md,
+                      const struct janas_gpu_tok_model *mmd,
+                      const float *streams, const float *cs, const float *sn,
+                      uint32_t pos0, uint32_t n, int want, uint32_t first,
+                      float *logits, float *hid_out);
 
 #endif

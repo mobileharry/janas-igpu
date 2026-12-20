@@ -325,7 +325,7 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     size_t B = m->blk, hd = (size_t)m->hc_n * m->d_model;
     /* the bf16 products' inputs and outputs where the GPU can be given
        them (janas_gpu_dense_mm: a prompt's blocks) */
-    m->hc_res = malloc(B * hd * sizeof(float));
+    m->hc_res = janas_m_out_alloc(m, B * hd * sizeof(float));
     /* the norms' streams, and at bf16 after them */
     m->hc_xn = janas_m_out_alloc(m, 2 * B * hd * sizeof(float));
     m->hc_lo = janas_m_out_alloc(m, 2 * B * m->hc_rank * sizeof(float));
@@ -369,7 +369,7 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
 
 void janas_m_hc_free(struct janas_llm_model *m)
 {
-    free(m->hc_res);
+    janas_aligned_free(m->hc_res);
     free(m->hc_q);
     free(m->hc_q2);
     janas_aligned_free(m->hc_tmp);
@@ -397,9 +397,9 @@ static int precise_mix_f32(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("JANAS_PRECISE_MIX_F32"),
-                   *c = getenv("JANAS_CHUNK_PREFILL");
-        on = e ? atoi(e) > 0 : (c && atoi(c) > 0);
+        const char *e = getenv("JANAS_PRECISE_MIX_F32");
+        /* asked for only: the CPU path keeps the production single pass */
+        on = e && atoi(e) > 0;
     }
     return on;
 }
@@ -686,20 +686,60 @@ void janas_m_hc_head(struct janas_llm_model *m, uint32_t first, uint32_t n)
  * 2048-token budget"); its streams kept for the next draft, then its final
  * mix.
  */
-int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
-                   uint32_t pos0, uint32_t first)
+struct mtp_prep_job {
+    struct janas_llm_model *m;
+    const float *hidden;
+    uint32_t n;
+    float *scratch;
+};
+
+static void mtp_prep_worker(void *arg, int tid, int nt)
 {
+    struct mtp_prep_job *p = arg;
+    struct janas_llm_model *m = p->m;
     size_t dm = m->d_model, hd = (size_t)m->hc_n * dm, nbc = 2 * dm / JANAS_QK;
-    const struct layer *ly = &m->mtp_layer;
     const float *en = f32(m, m->enorm), *hn = f32(m, m->hnorm);
-    float *c = m->cat; /* a row of [embedding; stream] */
-    for (uint32_t j = 0; j < n; j++) {
+    float *c = p->scratch + (size_t)tid * 2 * dm;
+    for (uint32_t j = (uint32_t)tid; j < p->n; j += (uint32_t)nt) {
         rms_norm(c, m->x + (size_t)j * dm, en, (uint32_t)dm, m->eps);
         for (uint32_t s = 0; s < m->hc_n; s++) {
-            rms_norm(c + dm, hidden + (size_t)j * hd + s * dm, hn + s * dm,
-                     (uint32_t)dm, m->eps);
+            rms_norm(c + dm, p->hidden + (size_t)j * hd + s * dm,
+                     hn + s * dm, (uint32_t)dm, m->eps);
             janas_q8k_quantize(c, m->catq + ((size_t)j * m->hc_n + s) * nbc,
                                (uint32_t)(2 * dm));
+        }
+    }
+}
+
+int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
+                   uint32_t pos0, uint32_t first, float *logits,
+                   int all_logits)
+{
+    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    const struct layer *ly = &m->mtp_layer;
+    if (n >= 64u && m->compute) {
+        int nthreads = janas_pool_active(m->compute);
+        if (nthreads < 1)
+            nthreads = 1;
+        float *scratch = malloc((size_t)nthreads * 2 * dm * sizeof(float));
+        if (!scratch)
+            return -1;
+        struct mtp_prep_job pj = {m, hidden, n, scratch};
+        janas_pool_run(m->compute, mtp_prep_worker, &pj);
+        free(scratch);
+    } else { /* a few tokens (drafts): the plain loop, no pool wake */
+        size_t nbc = 2 * dm / JANAS_QK;
+        const float *en = f32(m, m->enorm), *hn = f32(m, m->hnorm);
+        float *c = m->cat;
+        for (uint32_t j = 0; j < n; j++) {
+            rms_norm(c, m->x + (size_t)j * dm, en, (uint32_t)dm, m->eps);
+            for (uint32_t s = 0; s < m->hc_n; s++) {
+                rms_norm(c + dm, hidden + (size_t)j * hd + s * dm,
+                         hn + s * dm, (uint32_t)dm, m->eps);
+                janas_q8k_quantize(c,
+                                   m->catq + ((size_t)j * m->hc_n + s) * nbc,
+                                   (uint32_t)(2 * dm));
+            }
         }
     }
     /* stream s of token j at row j hc_n + s: the residual's layout */
@@ -711,6 +751,12 @@ int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
                                    .cols = 2 * dm,
                                    .n_vec = (size_t)n * m->hc_n};
     janas_m_products(m, janas_m_gpu(m, 0), &tp, 1);
+    if (!all_logits && n >= 64u && m->gtok_mtp_state == 1) {
+        int g = janas_m_mtp_gpu_layer(m, n, pos0, first, logits != NULL,
+                                      logits);
+        if (g != 0)
+            return g;
+    }
     hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0], 0,
            n);
     memset(m->x, 0, (size_t)n * dm * sizeof(float));

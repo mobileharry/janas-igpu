@@ -33,7 +33,7 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uint d; float eps, os, ps; uint det; } p;
+layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uvec2 q256b, q32b; uint d; float eps, os, ps; uint det; } p;
 
 /* The workgroup's sum: each subgroup's in one operation, then the
    subgroups' in a fixed order. */
@@ -122,9 +122,12 @@ int q8(float v, float id)
 void main()
 {
     /* vector j of a block (workgroup y): d floats a vector, d / 256
-       quantized blocks */
+       quantized blocks, one workgroup a block (workgroup x): each block
+       makes the vector's sum of squares, the same operations in the same
+       order, so the same bits, then normalizes and quantizes its own
+       block, a value a thread */
     uint t = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, d = p.d;
-    uint j = gl_WorkGroupID.y, xo0 = j * d;
+    uint j = gl_WorkGroupID.y, xo0 = j * d, nb = d / 256u;
     F X = F(p.x), A = F(p.add), Wt = F(p.w), XO = F(p.xo);
     U Q = U(p.q256), Q32 = U(p.q32);
     float scale = 1.0;
@@ -205,33 +208,46 @@ void main()
     barrier();
     uint l = t / 32u;
     float m32 = max(max(m8[4u * l], m8[4u * l + 1u]), max(m8[4u * l + 2u], m8[4u * l + 3u]));
-    float m256 = 0.0;
-    for (uint k = 0; k < 32u; k++)
-        m256 = max(m256, m8[k]);
-    precise float dd = q_scale(m256);
-    float id = q_inv(dd);
+    bool hasq = set(p.q256);
+    precise float dd = 0.0;
+    int qa = 0;
+    uint wa = 0u;
+    if (hasq) {
+        float m256 = 0.0;
+        for (uint k = 0; k < 32u; k++)
+            m256 = max(m256, m8[k]);
+        dd = q_scale(m256);
+        float id = q_inv(dd);
+        qa = q8(v, id);
+        wa = subgroupClusteredOr((uint(qa) & 0xffu) << (8u * (t % 4u)), 4u);
+    }
     precise float d32 = q_scale(m32);
     float id32 = q_inv(d32);
-    int qa = q8(v, id), qb = q8(v, id32);
+    int qb = q8(v, id32);
     /* four quants a word, from four neighbouring threads */
-    uint wa = subgroupClusteredOr((uint(qa) & 0xffu) << (8u * (t % 4u)), 4u);
     uint wb = subgroupClusteredOr((uint(qb) & 0xffu) << (8u * (t % 4u)), 4u);
-    uint base = (j * gl_NumWorkGroups.x + b) * 80u; /* 320 bytes a block */
+    uint base = (j * nb + b) * 80u; /* 320 bytes a block */
     if (t % 4u == 0u) {
-        Q.v[base + t / 4u] = wa;
+        if (set(p.q256))
+            Q.v[base + t / 4u] = wa;
         if (set(p.q32))
             Q32.v[base + t / 4u] = wb;
     }
     /* the sums of 16 quants: two of eight each */
-    int ca = subgroupClusteredAdd(qa, 8u), cb = subgroupClusteredAdd(qb, 8u);
-    if (t % 8u == 0u) {
-        s8a[t / 8u] = ca;
+    int cb = subgroupClusteredAdd(qb, 8u);
+    if (t % 8u == 0u)
         s8b[t / 8u] = cb;
+    if (hasq) {
+        int ca = subgroupClusteredAdd(qa, 8u);
+        if (t % 8u == 0u)
+            s8a[t / 8u] = ca;
     }
     barrier();
     if (t < 8u) {
-        int sa0 = s8a[4u * t] + s8a[4u * t + 1u], sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
-        Q.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
+        if (hasq) {
+            int sa0 = s8a[4u * t] + s8a[4u * t + 1u], sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
+            Q.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
+        }
         if (set(p.q32)) {
             int sb0 = s8b[4u * t] + s8b[4u * t + 1u], sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
             Q32.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
@@ -240,6 +256,63 @@ void main()
             Q32.v[base + 72u + t] = floatBitsToUint(dt);
         }
     }
-    if (t == 0u)
+    if (t == 0u && set(p.q256))
         Q.v[base + 72u] = floatBitsToUint(dd);
+    /* the residual pass: what the rounding of the first pass lost, again */
+    barrier();
+    if (set(p.q256b)) {
+        U Q2 = U(p.q256b);
+        float r = v - float(qa) * dd;
+        float rm = subgroupClusteredMax(abs(r), 8u);
+        if (t % 8u == 0u)
+            m8[t / 8u] = rm;
+        barrier();
+        float rm256 = 0.0;
+        for (uint k = 0; k < 32u; k++)
+            rm256 = max(rm256, m8[k]);
+        precise float dd2 = q_scale(rm256);
+        float id2 = q_inv(dd2);
+        int qa2 = q8(r, id2);
+        uint wa2 = subgroupClusteredOr((uint(qa2) & 0xffu) << (8u * (t % 4u)), 4u);
+        if (t % 4u == 0u)
+            Q2.v[base + t / 4u] = wa2;
+        int ca2 = subgroupClusteredAdd(qa2, 8u);
+        if (t % 8u == 0u)
+            s8a[t / 8u] = ca2;
+        barrier();
+        if (t < 8u) {
+            int sa0 = s8a[4u * t] + s8a[4u * t + 1u], sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
+            Q2.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
+        }
+        if (t == 0u)
+            Q2.v[base + 72u] = floatBitsToUint(dd2);
+        barrier();
+    }
+    if (set(p.q32b)) {
+        U Q322 = U(p.q32b);
+        float r = v - float(qb) * d32;
+        float rm = subgroupClusteredMax(abs(r), 8u);
+        if (t % 8u == 0u)
+            m8[t / 8u] = rm;
+        barrier();
+        uint l2 = t / 32u;
+        float m32b = max(max(m8[4u * l2], m8[4u * l2 + 1u]), max(m8[4u * l2 + 2u], m8[4u * l2 + 3u]));
+        precise float d32b = q_scale(m32b);
+        float idb = q_inv(d32b);
+        int qb2 = q8(r, idb);
+        uint wb2 = subgroupClusteredOr((uint(qb2) & 0xffu) << (8u * (t % 4u)), 4u);
+        if (t % 4u == 0u)
+            Q322.v[base + t / 4u] = wb2;
+        int cb2 = subgroupClusteredAdd(qb2, 8u);
+        if (t % 8u == 0u)
+            s8b[t / 8u] = cb2;
+        barrier();
+        if (t < 8u) {
+            int sb0 = s8b[4u * t] + s8b[4u * t + 1u], sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
+            Q322.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
+            precise float dt2 = q_scale(
+                max(max(m8[4u * t], m8[4u * t + 1u]), max(m8[4u * t + 2u], m8[4u * t + 3u])));
+            Q322.v[base + 72u + t] = floatBitsToUint(dt2);
+        }
+    }
 }

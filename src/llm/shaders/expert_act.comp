@@ -27,7 +27,9 @@ layout(constant_id = 2) const uint KIND = 0;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 g, u, x; uint blocks, gelu; } p;
+layout(push_constant) uniform P { uvec2 g, u, x, x2; uint blocks, gelu; } p;
+
+bool set(uvec2 a) { return a.x != 0u || a.y != 0u; }
 
 /* The workgroup's maximum: each subgroup's in one operation, then the
    subgroups' - two barriers, not one per level of a tree. */
@@ -100,11 +102,11 @@ void main()
     }
     if (KIND == 1u) {
         /* each group of 32 its largest magnitude and scale */
+        uint l = t / 32u;
         float mc = subgroupClusteredMax(abs(h), 8u);
         if (t % 8u == 0u)
             m8[t / 8u] = mc;
         barrier();
-        uint l = t / 32u;
         float m32 = max(max(m8[4u * l], m8[4u * l + 1u]), max(m8[4u * l + 2u], m8[4u * l + 3u]));
         precise float d32 = m32 * 0.007874015718698502;
         precise float id32 = d32 > 0.0 ? recip_det(d32) : 0.0;
@@ -132,6 +134,41 @@ void main()
                 0.007874015718698502;
             X.v[o32 + t] = floatBitsToUint(dk);
         }
+        barrier();
+        if (set(p.x2)) {
+            U X2 = U(p.x2);
+            float r = h - float(q_s[t]) * d32;
+            float mc2 = subgroupClusteredMax(abs(r), 8u);
+            if (t % 8u == 0u)
+                m8[t / 8u] = mc2;
+            barrier();
+            float m32b = max(max(m8[4u * l], m8[4u * l + 1u]), max(m8[4u * l + 2u], m8[4u * l + 3u]));
+            precise float d32b = m32b * 0.007874015718698502;
+            precise float idb = d32b > 0.0 ? recip_det(d32b) : 0.0;
+            precise float qb = roundEven(r * idb);
+            int q2 = int(clamp(qb, -127.0, 127.0));
+            barrier();
+            q_s[t] = q2;
+            int cs2 = subgroupClusteredAdd(q2, 8u);
+            if (t % 8u == 0u)
+                s8[t / 8u] = cs2;
+            barrier();
+            if (t < 64u)
+                X2.v[o32 + t] = uint(q_s[4u * t] & 0xff) | (uint(q_s[4u * t + 1u] & 0xff) << 8) |
+                                (uint(q_s[4u * t + 2u] & 0xff) << 16) |
+                                (uint(q_s[4u * t + 3u] & 0xff) << 24);
+            else if (t < 72u) {
+                uint k = t - 64u;
+                int s0 = s8[4u * k] + s8[4u * k + 1u], s1 = s8[4u * k + 2u] + s8[4u * k + 3u];
+                X2.v[o32 + t] = uint(s0 & 0xffff) | (uint(s1 & 0xffff) << 16);
+            } else if (t < 80u) {
+                uint k = t - 72u;
+                precise float dk =
+                    max(max(m8[4u * k], m8[4u * k + 1u]), max(m8[4u * k + 2u], m8[4u * k + 3u])) *
+                    0.007874015718698502;
+                X2.v[o32 + t] = floatBitsToUint(dk);
+            }
+        }
         return;
     }
     /* the block's largest magnitude (max is exact in any order) */
@@ -157,4 +194,30 @@ void main()
         X.v[o + t] = uint(s0 & 0xffff) | (uint(s1 & 0xffff) << 16);
     } else if (t == 72u)
         X.v[o + t] = floatBitsToUint(d);
+    barrier();
+    if (set(p.x2)) {
+        U X2 = U(p.x2);
+        float r = h - float(q_s[t]) * d;
+        float amax2 = wg_max(abs(r));
+        precise float d2 = amax2 * 0.007874015718698502;
+        precise float id2 = d2 > 0.0 ? recip_det(d2) : 0.0;
+        precise float qf = roundEven(r * id2);
+        barrier();
+        q_s[t] = int(clamp(qf, -127.0, 127.0));
+        barrier();
+        if (t < 64u)
+            X2.v[o + t] = uint(q_s[4u * t] & 0xff) | (uint(q_s[4u * t + 1u] & 0xff) << 8) |
+                          (uint(q_s[4u * t + 2u] & 0xff) << 16) |
+                          (uint(q_s[4u * t + 3u] & 0xff) << 24);
+        else if (t < 72u) {
+            uint k = t - 64u;
+            int s0 = 0, s1 = 0;
+            for (uint i = 0; i < 16u; i++) {
+                s0 += q_s[32u * k + i];
+                s1 += q_s[32u * k + 16u + i];
+            }
+            X2.v[o + t] = uint(s0 & 0xffff) | (uint(s1 & 0xffff) << 16);
+        } else if (t == 72u)
+            X2.v[o + t] = floatBitsToUint(d2);
+    }
 }

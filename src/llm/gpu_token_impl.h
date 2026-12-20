@@ -20,6 +20,7 @@
 /* The push constants of each shader, laid out as its GLSL block. */
 struct push_nq {
     uint32_t x[2], add[2], w[2], xo[2], q256[2], q32[2], xn[2];
+    uint32_t q256b[2], q32b[2];
     uint32_t d;
     float eps;
     float os; /* x + add times os (0: as it is), Gemma 4's output scale */
@@ -61,6 +62,7 @@ struct push_am {
     uint32_t list[2];    /* as push_at's */
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
     uint32_t xf[2];      /* the outputs as floats too, if set */
+    uint32_t q256b[2], q32b[2]; /* two-pass residual layouts, if set */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -96,6 +98,7 @@ struct push_ggate {
     float eps;
     uint32_t sig;   /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
     uint32_t xf[2]; /* the outputs as floats too, if set */
+    uint32_t q256b[2], q32b[2]; /* two-pass residual layouts, if set */
 };
 struct push_hd { /* hd_rot.comp */
     uint32_t x[2], y[2], sg[2];
@@ -130,6 +133,7 @@ struct push_id {
     uint32_t t[2];
     uint32_t rows, nb, tiles;
     uint32_t ngroups; /* b32_mmid.comp: the groups of 32 a row */
+    uint32_t q2off;   /* bytes from an entry's x to its residual pass */
 };
 struct push_sm {
     uint32_t g[2], u[2], h[2];
@@ -137,18 +141,24 @@ struct push_sm {
 };
 /* qwen4exp's mixes and n-gram embeddings (hc_*.comp, ng_*.comp) */
 struct push_hn {
-    uint32_t res[2], w[2], xn[2], xb[2];
+    uint32_t res[2], w[2], xn[2], xb[2], q32[2];
     uint32_t d, hc;
     float eps;
 };
 struct push_ha {
     uint32_t x[2], xb[2];
     uint32_t n, silu;
+    float scale; /* before the activation, 0: as it is */
 };
 struct push_hm {
-    uint32_t xn[2], g[2], out[2];
+    uint32_t xn[2], g[2], out[2], q256[2], q32[2];
     uint32_t d, hc;
 };
+struct push_inj {
+    uint32_t w[2], x[2], y[2];
+    uint32_t rows, nb, nv, xs, ys;
+};
+
 struct push_hcb {
     uint32_t res[2], out[2], inj[2];
     uint32_t d, hc, init;
@@ -204,6 +214,10 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
 /* JANAS_GPU_Q16=1 and a head of hd numbers: q at sixteen bits
    (gpu_token_rec.c) */
 int janas_gt_q16_on(uint32_t hd);
+/* JANAS_CHUNK_PREFILL=1 (or JANAS_PRECISE_ATTN=1): the attention's scores
+   as float products on q left in float (attn_decode.comp's KIND bit 13;
+   gpu_token_rec.c) */
+int janas_gt_fq8_on(void);
 /* attn_decode.comp's constant 2: its G query heads, 256 with q at
    sixteen bits, 512 with the cache's numbers at sixteen bits (1024 more
    for half floats, 2048 for bfloat16), 4096 with values of four bits
@@ -212,11 +226,12 @@ int janas_gt_q16_on(uint32_t hd);
 static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kt,
                                          int vt)
 {
-    int wide = janas_kv_wide(kt);
-    return g | (!wide && janas_gt_q16_on(hd) ? 256u : 0u) | (wide ? 512u : 0u) |
-           (kt == JANAS_KVT_F16 ? 1024u : 0u) |
+    int wide = janas_kv_wide(kt), fq8 = !wide && janas_gt_fq8_on();
+    return g | (!wide && !fq8 && janas_gt_q16_on(hd) ? 256u : 0u) |
+           (wide ? 512u : 0u) | (kt == JANAS_KVT_F16 ? 1024u : 0u) |
            (kt == JANAS_KVT_BF16 ? 2048u : 0u) |
-           (vt == JANAS_KVT_Q4R ? 4096u : 0u);
+           (vt == JANAS_KVT_Q4R ? 4096u : 0u) |
+           (fq8 ? 8192u : 0u);
 }
 static inline uint32_t janas_gt_att_g(uint32_t gt, uint32_t hd)
 {
@@ -232,6 +247,7 @@ struct push_pa { /* ple_act.comp */
 };
 struct push_ac {
     uint32_t g[2], u[2], x[2];
+    uint32_t x2[2]; /* the residual pass's layout, if set */
     uint32_t blocks, gelu; /* as push_sm's */
 };
 _Static_assert(sizeof(struct push_qk) <= JANAS_G_PUSH_BYTES, "push size");
@@ -281,6 +297,9 @@ enum {
     PH_ROUTER,
     PH_COMBINE,
     PH_BETWEEN,
+    PH_HCD,
+    PH_HCN,
+    PH_HDM,
     PH_N
 };
 #define MAX_TS 1024
@@ -336,8 +355,8 @@ struct janas_gpu_tok {
     int gelu;          /* the feed-forward's activation: md's */
     /* qwen3.5's recurrent layers (sm_gb: the betas and decays of a short
        block, sm_gx: those of a long one's raw dot products) */
-    VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx;
-    VkPipeline p_gc, p_gs, p_gl, p_gr, p_gg, p_gb, p_gx;
+    VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx, sm_gk;
+    VkPipeline p_gc, p_gs, p_gl, p_gr, p_gg, p_gb, p_gx, p_gk;
     size_t *par;      /* per layer: its parameters' offsets in buf (PAR_*) */
     struct stage buf; /* every intermediate, one allocation */
     /* on a card with memory of its own buf is in that memory (its map this
@@ -350,8 +369,8 @@ struct janas_gpu_tok {
     size_t part_floats; /* room for the runs of a block, floats */
     uint32_t rec_nch;   /* the runs a token of the block being recorded has */
     size_t o_part;
-    size_t o_x, o_x1, o_q256, o_q32, o_qkv, o_ywo, o_gu, o_h, o_yd, o_rope,
-        o_logits, o_pos;
+    size_t o_x, o_x1, o_q256, o_q32, o_hcq32, o_qkv, o_ywo, o_gu, o_h, o_yd,
+        o_rope, o_logits, o_pos;
     /* Gemma 4: the sliding-window layers' RoPE tables, a sandwich norm's
        output */
     size_t o_rope2, o_post;
@@ -365,6 +384,8 @@ struct janas_gpu_tok {
        first), beta and alpha, their raw output, the betas and decays used
        (for the log), the query's gates, the final hidden states */
     size_t o_xnf, o_mix, o_z, o_conv, o_ba, o_att, o_bd, o_gate, o_hid;
+    /* the same in the eight-bit products' second (residual) pass */
+    size_t o_q256b, o_q32b, o_h2, o_h32b;
     int log_ok; /* the model's log is where the GPU reads and writes */
     /* a mixture: a submission a layer ([n][all][hidden], n_layer + 1 of
        them, each recorded for the runs in seg_nch), its shaders; the
@@ -403,6 +424,10 @@ struct janas_gpu_tok {
     VkPipeline p_tk, p_ga, p_cb, p_sm;
     size_t o_r, o_pe, o_pw, o_shw, o_sh, o_xg, o_egu, o_eh, o_dout, o_gt, o_inv,
         o_tab1, o_tab2, o_ind;
+    /* the same activations' second (residual) pass (two-pass precise) */
+    size_t o_xgb, o_eh2;
+    int two_pass;
+    int stop_after_attn; /* MTP prompt prefill: only the KV of the layer */
     /* a dense layer's or a shared expert's activation as floats and in
        blocks of 32, where a down matrix is in blocks of 32 */
     size_t o_hf, o_h32;
@@ -445,6 +470,15 @@ struct janas_gpu_tok {
     struct stage at;
     VkShaderModule sm_pl;
     VkPipeline p_pl;
+    /* qwen4exp's / a mixture's layer plan on the GPU with a table of the
+       layer's experts rebuilt before each segment (gpu_token_moe.c
+       janas_gt_arena_layer_fill): 0 off */
+    int layer_plan;
+    uint32_t lp_layer;
+    uint32_t logits_rows; /* rows of logits held: all == 1 asks up to this */
+    uint8_t *lp_used;     /* per layer (64 bytes): experts chosen this pass */
+    uint8_t *lp_prev;     /* the pass before's, read ahead while a layer runs */
+#define GT_GPLAN_MAX_EXPERTS 512u
     /* the feed-forwards' widths padded to whole groups of 256: the
        experts' (effp) and the shared expert's or dense one's (ffp) */
     uint32_t effp, ffp;
@@ -454,8 +488,8 @@ struct janas_gpu_tok {
        the gated values; their shaders (gpu_token_hc.c) */
     size_t o_res, o_hxn, o_hxb, o_lo, o_lob, o_hg, o_inj, o_hmean, o_ngk, o_ngv,
         o_ngeb, o_nggv, o_ngemb, o_ngw;
-    VkShaderModule sm_hn, sm_ha, sm_hm, sm_hcb, sm_ngg, sm_ngc;
-    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc;
+    VkShaderModule sm_hn, sm_ha, sm_hm, sm_hcb, sm_ngg, sm_ngc, sm_inj;
+    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc, p_inj;
     /* qwen4exp's indexer: the block's queries and keys, the cos and sin of
        the tokens' positions and the blocks' (the caller's), the scores of
        every block for each token (nbs a token), the positions each attends
@@ -523,6 +557,12 @@ void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
                      VkPipeline *bound, VkDeviceAddress x, uint32_t d,
                      uint32_t n, int perm, VkDeviceAddress q256,
                      VkDeviceAddress q32, int det);
+/* x (n vectors of d floats) quantized into q32 layout (blocks of 32),
+   scale applied to x first (0: as it is) */
+void janas_gt_rec_quant32(struct janas_gpu *g, struct janas_gpu_tok *t,
+                          VkPipeline *bound, VkDeviceAddress x,
+                          VkDeviceAddress q32, uint32_t d, uint32_t n,
+                          float scale);
 int janas_gt_rec_gemma_moe(struct janas_gpu *g, struct janas_gpu_tok *t,
                            const struct janas_gpu_tok_model *md,
                            const struct janas_gpu_tok_layer *ly,
@@ -637,6 +677,9 @@ void janas_gt_free_gseg(struct janas_gpu *g, struct janas_gpu_tok *t);
 int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
                           const struct janas_gpu_tok_model *md, uint32_t n,
                           uint32_t first, int ai, int hi, uint32_t nch);
+/* Layer 0's CPU plan of the MTP block (gpu_token_moe.c plan) */
+int janas_gt_mtp_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md, uint32_t n);
 /* The submissions of a block shape ([n][ai][hi]) recorded for nch runs
    (made again if recorded for others), or NULL */
 VkCommandBuffer *janas_gt_segments(struct janas_gpu *g, struct janas_gpu_tok *t,

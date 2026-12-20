@@ -3,22 +3,63 @@
 #version 450
 // qwen4exp's mix, its last step (model_hc.c mean_worker): the sublayer's
 // input, the mean over a token's hc streams of each normalized stream (xn)
-// times sigmoid of its gate (g), into out (d floats a token), for
-// norm_quant.comp to quantize. A thread per number (x) and token (y).
+// times sigmoid of its gate (g), into out (d floats a token), quantized on
+// the way into q256 and q32 as norm_quant.comp makes them. A workgroup per
+// block of 256 values (x) and token (y).
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
 layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
 // xn, g: n rows of hc x d floats; out: n rows of d
-layout(push_constant) uniform P { uvec2 xn, g, out_; uint d, hc; } p;
+layout(push_constant) uniform P { uvec2 xn, g, out_, q256, q32; uint d, hc; } p;
+
+shared float m8[32];
+shared int s8a[32], s8b[32];
+
+float recip_det(float d)
+{
+    precise float y = uintBitsToFloat(0x7EF311C3u - floatBitsToUint(d));
+    for (int i = 0; i < 3; i++)
+        y = fma(y, fma(-d, y, 1.0), y);
+    return y;
+}
+
+float div_cr(float a, float b)
+{
+    precise float r = recip_det(b);
+    precise float q = a * r;
+    precise float e = fma(-q, b, a);
+    return fma(e, r, q);
+}
+
+float q_scale(float m) { return div_cr(m, 127.0); }
+
+float q_inv(float d)
+{
+    if (d <= 0.0)
+        return 0.0;
+    return div_cr(1.0, d);
+}
+
+int q8(float v, float id)
+{
+    precise float q = roundEven(v * id);
+    return int(clamp(q, -127.0, 127.0));
+}
 
 void main()
 {
-    uint i = gl_GlobalInvocationID.x, j = gl_WorkGroupID.y;
+    uint t = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
+    uint i = b * 256u + t;
     if (i >= p.d)
         return;
     F XN = F(p.xn), G = F(p.g);
@@ -26,5 +67,51 @@ void main()
     float s = 0.0;
     for (uint c = 0u; c < p.hc; c++)
         s += XN.v[o + c * p.d] / (1.0 + exp(-G.v[o + c * p.d]));
-    W(p.out_).v[j * p.d + i] = s / float(p.hc);
+    float v = s / float(p.hc);
+    W(p.out_).v[j * p.d + i] = v;
+    /* quantized as norm_quant.comp's block of 256 */
+    float mc = subgroupClusteredMax(abs(v), 8u);
+    if (t % 8u == 0u)
+        m8[t / 8u] = mc;
+    barrier();
+    uint l = t / 32u;
+    float m32 = max(max(m8[4u * l], m8[4u * l + 1u]),
+                    max(m8[4u * l + 2u], m8[4u * l + 3u]));
+    float m256 = 0.0;
+    for (uint k = 0; k < 32u; k++)
+        m256 = max(m256, m8[k]);
+    precise float dd = q_scale(m256);
+    float id = q_inv(dd);
+    precise float d32 = q_scale(m32);
+    float id32 = q_inv(d32);
+    int qa = q8(v, id), qb = q8(v, id32);
+    uint wa = subgroupClusteredOr((uint(qa) & 0xffu) << (8u * (t % 4u)), 4u);
+    uint wb = subgroupClusteredOr((uint(qb) & 0xffu) << (8u * (t % 4u)), 4u);
+    uint nb = p.d / 256u;
+    uint base = (j * nb + b) * 80u;
+    U Q = U(p.q256), Q32 = U(p.q32);
+    if (t % 4u == 0u) {
+        Q.v[base + t / 4u] = wa;
+        Q32.v[base + t / 4u] = wb;
+    }
+    int ca = subgroupClusteredAdd(qa, 8u), cb = subgroupClusteredAdd(qb, 8u);
+    if (t % 8u == 0u) {
+        s8a[t / 8u] = ca;
+        s8b[t / 8u] = cb;
+    }
+    barrier();
+    if (t < 8u) {
+        int sa0 = s8a[4u * t] + s8a[4u * t + 1u],
+            sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
+        Q.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
+        int sb0 = s8b[4u * t] + s8b[4u * t + 1u],
+            sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
+        Q32.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
+        precise float dt =
+            q_scale(max(max(m8[4u * t], m8[4u * t + 1u]),
+                        max(m8[4u * t + 2u], m8[4u * t + 3u])));
+        Q32.v[base + 72u + t] = floatBitsToUint(dt);
+    }
+    if (t == 0u)
+        Q.v[base + 72u] = floatBitsToUint(dd);
 }

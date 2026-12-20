@@ -6,10 +6,11 @@
 // janas_gpu_dense_mm); or Q8_0 (2: blocks of 32, an fp16 scale and 32
 // int8, rows of cols / 32 blocks), on float vectors as the CPU's
 // janas_q8w_dot takes them (Qwen3.8-Flash-Next's mixes rewritten by
-// JANAS_HC_MIX=q8, gpu_token_hc.c). Tiles of 64 rows by 64 vectors, 16 columns staged
-// per barrier, each invocation 4 rows by 4 vectors. y[v * ys + r] = scale x
-// the dot product of row r with vector v (vectors cols floats apart). NOT
-// bit for bit with the CPU: summed in another order.
+// JANAS_HC_MIX=q8, gpu_token_hc.c). Tiles of 64 rows by 128 vectors, 32
+// columns staged per barrier, each invocation 4 rows by 8 vectors.
+// y[v * ys + r] = scale x the dot product of row r with vector v
+// (vectors cols floats apart). NOT bit for bit with the CPU: summed in
+// another order.
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -19,7 +20,7 @@ layout(constant_id = 0) const uint NV = 8; // unused
 layout(constant_id = 1) const uint SG = 8; // unused
 layout(constant_id = 2) const uint KIND = 0;
 
-const uint BM = 64u, BN = 64u, BK = 16u;
+const uint BM = 64u, BN = 128u, BK = 32u;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F1 { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
@@ -30,59 +31,81 @@ layout(push_constant) uniform P { uvec2 w, x, y; uint rows, cols, nv, ys; float 
 shared float sa[BK * BM];
 shared float sb[BK * BN];
 
-// weight k of row r
-float wt(uint r, uint k)
+float bf2f(uint u, uint odd)
 {
-    uint i = r * p.cols + k;
-    if (KIND == 0u)
-        return F1(p.w).v[i];
-    if (KIND == 2u) {
-        /* the block's first byte: its scale, then its quants */
-        uint b = (r * (p.cols / 32u) + k / 32u) * 34u;
-        U1 W = U1(p.w);
-        uint dw = W.v[b >> 2];
-        float d = unpackHalf2x16((b & 2u) != 0u ? dw >> 16 : dw & 0xffffu).x;
-        uint qb = b + 2u + k % 32u;
-        int q = bitfieldExtract(int(W.v[qb >> 2]), int(8u * (qb & 3u)), 8);
-        return d * float(q);
-    }
-    uint u = U1(p.w).v[i >> 1];
-    return uintBitsToFloat((i & 1u) != 0u ? u & 0xffff0000u : u << 16);
+    return uintBitsToFloat((odd & 1u) != 0u ? (u & 0xffff0000u) : (u << 16));
 }
 
 void main()
 {
     F1 X = F1(p.x);
     FO Y = FO(p.y);
+    U1 W1 = U1(p.w);
     uint id = gl_LocalInvocationID.x;
     uint r0 = gl_WorkGroupID.x * BM, v0 = gl_WorkGroupID.y * BN;
     uint tr = id % 16u, tc = id / 16u;
-    uint ld = id / 4u, kq = (id % 4u) * 4u; // staging: a row (vector), 4 columns
-    uint rl = min(r0 + ld, p.rows - 1u), vl = min(v0 + ld, p.nv - 1u);
-    float acc[16];
-    [[unroll]] for (uint i = 0; i < 16u; i++) acc[i] = 0.0;
+    /* staging: 4 invocations a row (vector), 8 numbers each of a 32 block */
+    uint sr = id / 4u, ss = id % 4u;
+    uint rl = min(r0 + sr, p.rows - 1u);
+    float acc[32];
+    [[unroll]] for (uint i = 0; i < 32u; i++) acc[i] = 0.0;
     for (uint k0 = 0; k0 < p.cols; k0 += BK) {
-        [[unroll]] for (uint i = 0; i < 4u; i++) {
-            sa[(kq + i) * BM + ld] = wt(rl, k0 + kq + i);
-            sb[(kq + i) * BN + ld] = X.v[vl * p.cols + k0 + kq + i];
+        /* weights: 64 rows */
+        if (KIND == 0u) {
+            uint base = rl * p.cols + k0 + ss * 8u;
+            [[unroll]] for (uint i = 0; i < 8u; i++)
+                sa[(ss * 8u + i) * BM + sr] = F1(p.w).v[base + i];
+        } else if (KIND == 1u) {
+            uint base = (rl * p.cols + k0 + ss * 8u) >> 1;
+            [[unroll]] for (uint i = 0; i < 4u; i++) {
+                uint u = W1.v[base + i];
+                sa[(ss * 8u + 2u * i) * BM + sr] = bf2f(u, 0u);
+                sa[(ss * 8u + 2u * i + 1u) * BM + sr] = bf2f(u, 1u);
+            }
+        } else {
+            uint b = (rl * (p.cols / 32u) + k0 / 32u) * 34u;
+            uint w0 = W1.v[b >> 2];
+            uint hw = (b & 2u) != 0u ? (w0 >> 16) : (w0 & 0xffffu);
+            float d = unpackHalf2x16(hw).x;
+            uint qb = b + 2u + ss * 8u;
+            uint dw = W1.v[qb >> 2];
+            uint sh = (qb & 3u) * 8u;
+            [[unroll]] for (uint i = 0; i < 8u; i++) {
+                uint off = sh + i * 8u;
+                uint word = off < 32u ? dw : W1.v[(qb >> 2) + (off >> 5)];
+                int q = int((word >> (off & 31u)) & 0xffu);
+                if (q >= 128) q -= 256;
+                sa[(ss * 8u + i) * BM + sr] = d * float(q);
+            }
+        }
+        /* activations: 128 vectors, two a thread */
+        [[unroll]] for (uint vh = 0; vh < 2u; vh++) {
+            uint sv = sr + vh * 64u;
+            uint vl = min(v0 + sv, p.nv - 1u);
+            uint base = vl * p.cols + k0 + ss * 8u;
+            [[unroll]] for (uint i = 0; i < 8u; i++)
+                sb[(ss * 8u + i) * BN + sv] = X.v[base + i];
         }
         barrier();
-        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
-            float a[4], b[4];
-            [[unroll]] for (uint i = 0; i < 4u; i++) {
-                a[i] = sa[kk * BM + tr * 4u + i];
-                b[i] = sb[kk * BN + tc * 4u + i];
+        for (uint kk = 0; kk < BK; kk++) {
+            vec4 a = vec4(sa[kk * BM + tr * 4u], sa[kk * BM + tr * 4u + 1u],
+                          sa[kk * BM + tr * 4u + 2u], sa[kk * BM + tr * 4u + 3u]);
+            [[unroll]] for (uint j = 0; j < 2u; j++) {
+                vec4 b = vec4(sb[kk * BN + tc * 8u + j * 4u],
+                              sb[kk * BN + tc * 8u + j * 4u + 1u],
+                              sb[kk * BN + tc * 8u + j * 4u + 2u],
+                              sb[kk * BN + tc * 8u + j * 4u + 3u]);
+                [[unroll]] for (uint i = 0; i < 4u; i++)
+                    [[unroll]] for (uint q = 0; q < 4u; q++)
+                        acc[(j * 4u + q) * 4u + i] += a[i] * b[q];
             }
-            [[unroll]] for (uint i = 0; i < 4u; i++)
-                [[unroll]] for (uint j = 0; j < 4u; j++)
-                    acc[i * 4u + j] += a[i] * b[j];
         }
         barrier();
     }
     [[unroll]] for (uint i = 0; i < 4u; i++)
-        [[unroll]] for (uint j = 0; j < 4u; j++) {
-            uint row = r0 + tr * 4u + i, v = v0 + tc * 4u + j;
+        [[unroll]] for (uint j = 0; j < 8u; j++) {
+            uint row = r0 + tr * 4u + i, v = v0 + tc * 8u + j;
             if (row < p.rows && v < p.nv)
-                Y.v[v * p.ys + row] = acc[i * 4u + j] * p.scale;
+                Y.v[v * p.ys + row] = acc[j * 4u + i] * p.scale;
         }
 }

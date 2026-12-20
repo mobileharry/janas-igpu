@@ -379,6 +379,9 @@ struct janas_llm_model {
     uint8_t *qkvz_split; /* the layers' qkv_split and z_split (aligned) */
     float *hd_gsg; /* the rotation's signs as floats, for the GPU (aligned) */
     struct janas_gpu_tok_model gtok_md;
+    struct janas_gpu_tok_model gtok_mtp;
+    struct janas_gpu_tok_layer gtok_mtp_layer;
+    int gtok_mtp_state; /* 1 taken, 0 not */
     struct janas_gpu_tok_layer *gtok_layers;
     struct janas_gpu_tok_layer *gblk_layers; /* the weights as they are,
                                                  with a GPU copy */
@@ -460,6 +463,7 @@ struct janas_llm_model {
     const struct janas_jns_layer *mtp_jl; /* its experts: layer table entry */
     uint32_t mtp_cl;                      /* and layer index in mtp_cache */
     const struct janas_jns_tensor *eh_proj, *enorm, *hnorm, *mtp_norm;
+    const float *hid_ext; /* a group's hidden rows for its callbacks */
     float *hid, *mtp_hid, *cat;
     /* an EAGLE-3 head in place of a block (model_eagle.c): its own parts */
     struct janas_eagle *eg;
@@ -1112,7 +1116,14 @@ int janas_m_hc_ng(struct janas_llm_model *m, const struct layer *ly,
    own residual into mtp_hid, its final mix of rows first .. n - 1 into xn
    and xq. 0, or -1. */
 int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
-                   uint32_t pos0, uint32_t first);
+                   uint32_t pos0, uint32_t first, float *logits,
+                   int all_logits);
+/* model_gpu.c: qwen4exp's MTP block's layer on the card after eh_proj
+   (streams in hc_res): 1 done (logits written when asked), 0 fall back to
+   the CPU's, -1 failed */
+int janas_m_mtp_gpu_layer(struct janas_llm_model *m, uint32_t n,
+                          uint32_t pos0, uint32_t first, int want,
+                          float *logits);
 /* the n-gram layer's start for a block (the GPU's, model_gpu.c): its
    history checked, its tokens into the ring, their rows of the table into
    ng_emb (n x d_model); the caller sets ng_hi to pos0 + n once the block

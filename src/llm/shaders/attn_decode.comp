@@ -52,6 +52,7 @@ const bool KV16 = (KIND & 512u) != 0u;
 const uint WK = (KIND >> 10u) & 3u; /* sixteen bits: 0 integers, 1 half
                                        floats, 2 bfloat16 */
 const bool V4 = (KIND & 4096u) != 0u; /* values of four bits */
+const bool FQ8 = (KIND & 8192u) != 0u; /* q in float, the cache at eight bits */
 const uint C = 128u;       /* positions a run: gpu_token.c ATT_RUN */
 /* G x hd and G x C: 2048 and 1024, or G x 256 and G x 128 where G is
    larger than 8 (Qwen3.8-Flash-Next's 12; gpu_token.c att_maxq) */
@@ -143,7 +144,7 @@ void main()
     /* the G query heads at eight bits and their scales, as qk_rope.comp
        left them */
     uint qo = j0 * p.qs + u * G * hd, nw = hd / 4u, hw = q16 ? 2u * nw : nw;
-    if (kv16) {
+    if (kv16 || FQ8) {
         /* the query heads as they are */
         for (uint k = t; k < G * hd; k += 256u)
             sq[k] = Q.v[qo + k];
@@ -160,18 +161,31 @@ void main()
     for (uint r0 = 0; r0 < C; r0 += 64u) {
         uint j = r0 + t / 4u, qq = t % 4u, jj = min(j, n - 1u);
         bool seen = j < n && p0 + j >= lo;
-        if (kv16) {
-            /* eight keys' numbers a load, float products */
-            uint w8 = spos[jj] * hd / 8u;
+        if (kv16 || FQ8) {
+            /* eight keys' numbers a load, float products; with the
+               eight-bit cache each key dequantized by the run's scale */
             float df[G];
             for (uint g = 0; g < G; g++)
                 df[g] = 0.0;
-            for (uint w = qq; w < hd / 8u; w += 4u) {
-                uvec4 k4 = KC.v[w8 + w];
-                for (uint e = 0; e < 8u; e++) {
-                    float kv = wide_of(comp(k4, e / 2u), e % 2u);
-                    for (uint g = 0; g < G; g++)
-                        df[g] += sq[g * hd + 8u * w + e] * kv;
+            if (kv16) {
+                uint w8 = spos[jj] * hd / 8u;
+                for (uint w = qq; w < hd / 8u; w += 4u) {
+                    uvec4 k4 = KC.v[w8 + w];
+                    for (uint e = 0; e < 8u; e++) {
+                        float kv = wide_of(comp(k4, e / 2u), e % 2u);
+                        for (uint g = 0; g < G; g++)
+                            df[g] += sq[g * hd + 8u * w + e] * kv;
+                    }
+                }
+            } else {
+                uint w16 = spos[jj] * hd / 16u;
+                for (uint w = qq; w < hd / 16u; w += 4u) {
+                    uvec4 k4 = KC.v[w16 + w];
+                    for (uint e = 0; e < 16u; e++) {
+                        float kv = float(byte_of(comp(k4, e / 4u), e % 4u));
+                        for (uint g = 0; g < G; g++)
+                            df[g] += sq[g * hd + 16u * w + e] * kv;
+                    }
                 }
             }
             float ksf = KS.v[spos[jj]] * p.scale;

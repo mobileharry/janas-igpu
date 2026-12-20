@@ -161,6 +161,8 @@ struct push {
     /* b32_matvec.comp, q8_0_matvec.comp: blocks of 32 past the row's
        whole groups of 256 */
     uint32_t tail;
+    /* two-pass int8 activation: bytes from x to its residual pass, 0 off */
+    uint32_t q2off;
 };
 
 struct janas_gpu {
@@ -445,6 +447,11 @@ int janas_g_copy_asked(void); /* JANAS_GPU_COPY=1 */
 int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
                         const struct janas_matvec_task *t, size_t rows,
                         VkDeviceAddress xa, VkDeviceAddress ya, size_t ys);
+/* ... with q2off bytes from xa to its second (residual) activation */
+int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
+                           const struct janas_matvec_task *t, size_t rows,
+                           VkDeviceAddress xa, VkDeviceAddress ya, size_t ys,
+                           uint32_t q2off);
 
 #endif
 #endif

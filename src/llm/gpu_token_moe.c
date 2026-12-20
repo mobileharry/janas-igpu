@@ -99,20 +99,24 @@ static void experts_product(struct janas_gpu *g, struct janas_gpu_tok *t,
                             VkPipeline *bound, VkPipeline mv, VkPipeline id,
                             VkDeviceAddress tab, uint32_t rows, uint32_t cols,
                             uint32_t nb, uint32_t tiles, uint32_t ngroups,
-                            size_t ind)
+                            size_t ind, uint32_t q2off)
 {
     if (mv) {
         /* the whole groups and the tail's blocks of 32 (b32_matvec's) */
         struct push pm = {.rows = rows,
                           .nb = cols / JANAS_QK,
                           .nv = tiles,
-                          .tail = cols % JANAS_QK / 32};
+                          .tail = cols % JANAS_QK / 32,
+                          .q2off = q2off};
         janas_g_push_addr(pm.w, tab);
         janas_gt_bind(g, bound, mv);
         janas_gt_push(g, &pm, sizeof(pm));
     } else {
-        struct push_id pi = {
-            .rows = rows, .nb = nb, .tiles = tiles, .ngroups = ngroups};
+        struct push_id pi = {.rows = rows,
+                             .nb = nb,
+                             .tiles = tiles,
+                             .ngroups = ngroups,
+                             .q2off = q2off};
         janas_g_push_addr(pi.t, tab);
         janas_gt_bind(g, bound, id);
         janas_gt_push(g, &pi, sizeof(pi));
@@ -137,29 +141,43 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
     int dt = ly->down.type, gtp = ly->gate.type;
     if (part == 2)
         goto sum;
+    int g32 = janas_g_x_in_32(gtp), d32 = janas_g_x_in_32(dt);
     struct push_ga pg = {.nb = nbd};
-    janas_g_push_addr(
-        pg.src, B + (janas_g_x_in_32(ly->gate.type) ? t->o_q32 : t->o_q256));
+    janas_g_push_addr(pg.src, B + (g32 ? t->o_q32 : t->o_q256));
     janas_g_push_addr(pg.dst, B + t->o_xg);
     janas_g_push_addr(pg.tok, B + t->o_gt);
     janas_gt_bind(g, bound, t->p_ga);
     janas_gt_push(g, &pg, sizeof(pg));
     g->vkCmdDispatch(g->cb, np, 1, 1);
+    if (t->two_pass && t->o_xgb) {
+        janas_g_push_addr(pg.src, B + (g32 ? t->o_q32b : t->o_q256b));
+        janas_g_push_addr(pg.dst, B + t->o_xgb);
+        janas_gt_push(g, &pg, sizeof(pg));
+        g->vkCmdDispatch(g->cb, np, 1, 1);
+    }
     janas_g_compute_barrier(g);
+    uint32_t q2g = t->two_pass && t->o_xgb
+                       ? (uint32_t)(t->o_xgb - t->o_xg)
+                       : 0,
+             q2d = t->two_pass && t->o_eh2
+                       ? (uint32_t)(t->o_eh2 - t->o_eh)
+                       : 0;
     experts_product(g, t, bound, by_rows(g, t, gtp, n),
                     gtp == JANAS_MXFP4  ? g->pipe_idmx
                     : gtp == JANAS_Q3_K ? g->pipe_id3
                     : gtp == JANAS_Q2_0 ? g->pipe_idb[2]
                                         : g->pipe_id4,
                     B + t->o_tab1, md->eff, md->dm, nbd, t->tiles1, md->dm / 32,
-                    t->o_ind);
+                    t->o_ind, q2g);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_GATEUP);
     struct push_ac ac = {.blocks = np * nbf, .gelu = (uint32_t)t->gelu};
     janas_g_push_addr(ac.g, B + t->o_egu);
     janas_g_push_addr(ac.u, B + t->o_egu + (size_t)np * t->effp * 4);
     janas_g_push_addr(ac.x, B + t->o_eh);
-    janas_gt_bind(g, bound, janas_g_x_in_32(dt) ? g->pipea32 : g->pipea);
+    if (t->two_pass && t->o_eh2)
+        janas_g_push_addr(ac.x2, B + t->o_eh2);
+    janas_gt_bind(g, bound, d32 ? g->pipea32 : g->pipea);
     janas_gt_push(g, &ac, sizeof(ac));
     g->vkCmdDispatch(g->cb, np * nbf, 1, 1);
     janas_g_compute_barrier(g);
@@ -173,7 +191,7 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
                     : dt == JANAS_Q5_K  ? g->pipe_id5
                                         : g->pipe_id6,
                     B + t->o_tab2, md->dm, md->eff, nbf, t->tiles2,
-                    md->eff / 32, t->o_ind + 16);
+                    md->eff / 32, t->o_ind + 16, q2d);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_DOWN);
     if (part == 1)
@@ -369,7 +387,112 @@ static int tier_load(struct janas_gpu *g, struct janas_gpu_tok *t,
 }
 
 /* The experts of a layer moe_plan.comp takes at most (its MAXE) */
-#define GPLAN_MAX_EXPERTS 512
+#define GPLAN_MAX_EXPERTS GT_GPLAN_MAX_EXPERTS
+
+/* A mixture's layer l on the GPU with a table of the addresses of all its
+   experts, rebuilt from the cache before its segment runs: every expert of
+   the layer is asked of fetch at once (the cache keeps a request's experts
+   together, expert_cache.h) and its address is written into t->at's row of
+   the layer. The segment's commands then plan on the GPU (moe_plan.comp)
+   from the router's choice, no CPU sort or table writing each block. 0, or
+   -1 (the cache could not give the whole layer). */
+int janas_gt_arena_layer_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
+                              const struct janas_gpu_tok_model *md, uint32_t l,
+                              const uint8_t *mask)
+{
+    uint32_t ne = md->n_expert;
+    const struct janas_gpu_tok_layer *ly = &md->layers[l];
+    if (ne > GPLAN_MAX_EXPERTS || !md->fetch || !t->p_pl)
+        return -1;
+    if (!t->at.buf) {
+        if (janas_g_make_local(g, &t->at, (size_t)md->n_layer * ne * 48) != 0) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "gpu arena layer fill: at alloc failed\n");
+            return -1;
+        }
+    }
+    size_t need = (size_t)ne * 48;
+    if (!t->up.buf) {
+        if (janas_g_make_stage(g, &t->up, need, 1) != 0) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "gpu arena layer fill: up alloc failed\n");
+            return -1;
+        }
+    } else if (t->up.bytes < need)
+        return -1;
+    uint32_t ids[GPLAN_MAX_EXPERTS], nu = 0;
+    for (uint32_t e = 0; e < ne; e++)
+        if (!mask || (mask[e >> 3] & (1u << (e & 7))))
+            ids[nu++] = e;
+    if (nu && md->fetch(md->ctx, l, ids, nu, t->slots) != 0) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr, "gpu arena layer fill: fetch failed layer %u\n", l);
+        return -1;
+    }
+    uint32_t nbd = md->dm / JANAS_QK, nbf = t->effp / JANAS_QK;
+    size_t gb = (size_t)md->eff * janas_qtype_row_bytes(ly->gate.type, md->dm),
+           db = (size_t)md->dm * janas_qtype_row_bytes(ly->down.type, md->eff) +
+                4,
+           pb = (size_t)md->dm * nbf * JANAS_Q6KP_PLANE;
+    uint32_t *w = (uint32_t *)t->up.map;
+    memset(w, 0, need);
+    for (uint32_t i = 0; i < nu; i++) {
+        uint32_t e = ids[i];
+        const uint8_t *s = t->slots[i];
+        VkDeviceAddress wg = janas_gt_addr_of(g, s + ly->off[0], gb),
+                        wu = janas_gt_addr_of(g, s + ly->off[1], gb),
+                        wd = janas_gt_addr_of(g, s + ly->off[2], db), p0 = 0,
+                        p1 = 0;
+        if (ly->down.type == JANAS_Q6_K_P &&
+            ((ly->poff[0] && !(p0 = janas_gt_addr_of(g, s + ly->poff[0], pb))) ||
+             (ly->poff[1] && !(p1 = janas_gt_addr_of(g, s + ly->poff[1], pb)))))
+            return -1;
+        if (!wg || !wu || !wd)
+            return -1;
+        uint32_t *en = w + 12 * e;
+        janas_g_push_addr(en, wg);
+        janas_g_push_addr(en + 2, wu);
+        janas_g_push_addr(en + 4, wd);
+        janas_g_push_addr(en + 6, p0);
+        janas_g_push_addr(en + 8, p1);
+        en[10] = en[11] = 0;
+        (void)nbd;
+    }
+    if (!t->up.coherent) {
+        VkMappedMemoryRange mr = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = t->up.mem,
+                                  .offset = 0,
+                                  .size = VK_WHOLE_SIZE};
+        g->vkFlushMappedMemoryRanges(g->dev, 1, &mr);
+    }
+    if (janas_g_copy(g, t->up.buf, 0, t->at.buf, (VkDeviceSize)l * ne * 48,
+                     need) != 0) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr, "gpu arena layer fill: copy failed layer %u\n", l);
+        return -1;
+    }
+    t->tier_loads += nu;
+    return 0;
+}
+
+/* Note the experts the router chose for layer l in a segment that just
+   ran (pe: n tokens, k each), for the layer plan's next fill to fetch only
+   those. */
+static void lp_note(struct janas_gpu_tok *t,
+                    const struct janas_gpu_tok_model *md, uint32_t l,
+                    uint32_t n)
+{
+    if (!t->layer_plan || !t->lp_used || l >= md->n_layer)
+        return;
+    const uint32_t *pe = (const uint32_t *)(t->buf.map + t->o_pe);
+    uint8_t *mask = t->lp_used + (size_t)l * 64u;
+    uint32_t np = n * md->k;
+    for (uint32_t p = 0; p < np; p++) {
+        uint32_t e = pe[p];
+        if (e < md->n_expert)
+            mask[e >> 3] |= (uint8_t)(1u << (e & 7));
+    }
+}
 
 int janas_gt_tier_fill(struct janas_gpu *g, struct janas_gpu_tok *t,
                        const struct janas_gpu_tok_model *md)
@@ -532,8 +655,12 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
              *inv = (uint32_t *)(t->buf.map + t->o_inv);
     memset(cnt, 0, (ne + 1) * sizeof(*cnt));
     for (uint32_t p = 0; p < np; p++) {
-        if (pe[p] >= ne)
+        if (pe[p] >= ne) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "gpu plan: pe>=ne l=%u p=%u e=%u ne=%u\n", l,
+                        p, pe[p], ne);
             return -1;
+        }
         cnt[pe[p] + 1]++;
     }
     if (md->routed)
@@ -555,8 +682,11 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     uint32_t ng = 0, nc = 0, nm = 0;
     int ncp = 0; /* copies left for one submission */
     if (!t->n_slot) {
-        if (md->fetch(md->ctx, l, t->ids, nd, t->slots) != 0)
+        if (md->fetch(md->ctx, l, t->ids, nd, t->slots) != 0) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "gpu plan: fetch failed l=%u nd=%u\n", l, nd);
             return -1;
+        }
         for (uint32_t i = 0; i < nd; i++)
             t->ids[ng++] = t->ids[i];
     } else {
@@ -652,8 +782,15 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                   !(p1 = janas_gt_addr_of(g, s + ly->poff[1], pb)))))
                 return -1;
         }
-        if (!wg || !wu || !wd)
+        if (!wg || !wu || !wd) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "gpu plan: addr missing l=%u expert %u wg=%llx wu=%llx "
+                        "wd=%llx\n",
+                        l, e, (unsigned long long)wg, (unsigned long long)wu,
+                        (unsigned long long)wd);
             return -1;
+        }
         VkDeviceAddress x = B + t->o_xg + (VkDeviceAddress)a * nbd * 320;
         /* gate and up at ep floats a pair: the rows past eff stay zero */
         table_entry(t1 + 12 * (2 * i), wg, x,
@@ -693,6 +830,12 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     t->cp_pending = ncp != 0;
     t->pend_nc = nc;
     return 0;
+}
+
+int janas_gt_mtp_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
+                      const struct janas_gpu_tok_model *md, uint32_t n)
+{
+    return plan(g, t, md, 0, n);
 }
 
 /*
@@ -791,6 +934,15 @@ static int cpu_part(struct janas_gpu *g, struct janas_gpu_tok *t,
     return g->vkEndCommandBuffer(t->cb_rows) == VK_SUCCESS ? 0 : -1;
 }
 
+static double gt_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+static double g_fill_s, g_rec_s, g_sub_s, g_stash_s, g_plan_s;
+static int g_fills;
+
 /* Segment s of a block of n tokens (seg: its shape's submissions): the
    plan of layer s - 1 on the CPU, then the submissions; ahead: layer s's
    experts read while the GPU computes. 0, or -1. */
@@ -800,10 +952,30 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
                     uint32_t nch, int ahead)
 {
     struct timespec p0, p1;
+    double d0 = gt_now();
     if (t->qp)
         clock_gettime(CLOCK_MONOTONIC, &p0);
-    if (s && plan(g, t, md, s - 1, n) != 0)
+    if (s && t->layer_plan) {
+        if (t->lp_layer != s - 1) {
+            const uint8_t *mask =
+                t->lp_used ? t->lp_used + (size_t)(s - 1) * 64u : NULL;
+            if (janas_gt_arena_layer_fill(g, t, md, s - 1, mask) != 0) {
+                if (getenv("JANAS_GPU_VERBOSE"))
+                    fprintf(stderr, "gpu seg_step: layer fill failed s=%u\n",
+                            s);
+                return -1;
+            }
+            t->lp_layer = s - 1;
+            g_fill_s += gt_now() - d0;
+            g_fills++;
+        }
+    } else if (s && plan(g, t, md, s - 1, n) != 0) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr, "gpu seg_step: cpu plan failed s=%u\n", s);
         return -1;
+    } else if (s) {
+        g_plan_s += gt_now() - d0;
+    }
     if (t->qp) {
         clock_gettime(CLOCK_MONOTONIC, &p1);
         t->plan_ns += (double)(p1.tv_sec - p0.tv_sec) * 1e9 +
@@ -816,17 +988,32 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
        found 79% of them instead of 87% and the prompt was no faster (10
        Oct 2026) */
     if (ahead && s + 1 < t->n_seg) {
-        /* those the card's tier does not hold: the ones it holds were
-           read again from the disk into slots of the cache in memory,
-           giving up others that the next block read again in turn - on an
-           RTX 5060 Ti a prompt went at 245-269 tokens/s, where the CPU
-           alone read it at 385-400 (issue #50, 16 Nov 2026) */
-        uint32_t want[4096], nw = 0; /* n_expert <= 4096, checked */
-        for (uint32_t e = 0; e < md->n_expert; e++)
-            if (!t->slot_of || t->slot_of[(size_t)s * md->n_expert + e] < 0)
-                want[nw++] = e;
-        if (nw)
-            md->prefetch(md->ctx, s, want, nw);
+        if (t->layer_plan) {
+            /* the layer's experts as the pass before chose them (the
+               router's choice of this one is known only once it runs) */
+            if (md->prefetch && t->lp_prev && s < md->n_layer) {
+                const uint8_t *m = t->lp_prev + (size_t)s * 64u;
+                uint32_t want[GPLAN_MAX_EXPERTS], nw = 0;
+                for (uint32_t e = 0; e < md->n_expert; e++)
+                    if (m[e >> 3] & (1u << (e & 7)))
+                        want[nw++] = e;
+                if (nw)
+                    md->prefetch(md->ctx, s, want, nw);
+            }
+        } else {
+            /* those the card's tier does not hold: the ones it holds were
+               read again from the disk into slots of the cache in memory,
+               giving up others that the next block read again in turn - on
+               an RTX 5060 Ti a prompt went at 245-269 tokens/s, where the
+               CPU alone read it at 385-400 (issue #50, 16 Nov 2026) */
+            uint32_t want[4096], nw = 0; /* n_expert <= 4096, checked */
+            for (uint32_t e = 0; e < md->n_expert; e++)
+                if (!t->slot_of ||
+                    t->slot_of[(size_t)s * md->n_expert + e] < 0)
+                    want[nw++] = e;
+            if (nw)
+                md->prefetch(md->ctx, s, want, nw);
+        }
     }
     /* past the first: the segment's products of the experts, then the
        rest - the CPU computing its experts between the two submissions,
@@ -836,11 +1023,14 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
        positions of 60) */
     int split = s != 0;
     VkCommandBuffer *a = &seg[2 * s], *b = &seg[2 * s + 1];
+    double r0 = gt_now();
     if ((!*a && janas_gt_make_cb(g, t, md, a, n, first, hi, nch, (int)s,
                                  split) != 0) ||
         (split && !*b &&
          janas_gt_make_cb(g, t, md, b, n, first, hi, nch, (int)s, 2) != 0))
         return -1;
+    g_rec_s += gt_now() - r0;
+    double q0 = gt_now();
     VkCommandBuffer pre = t->cp_pending ? g->cb : VK_NULL_HANDLE;
     t->cp_pending = 0;
     if (!split) {
@@ -859,6 +1049,7 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (janas_gt_submit_list(g, r2, 2, 1) != 0)
             return -1;
     }
+    g_sub_s += gt_now() - q0;
     t->pend_nc = 0;
     return 0;
 }
@@ -931,10 +1122,42 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* a block whose tokens choose some 4 times each expert or more: those
        few that no token takes are under 2% (e^-4) */
     int ahead = md->prefetch && (size_t)n * md->k >= 4 * (size_t)md->n_expert;
-    t->cp_pending = 0, t->pend_nc = 0;
-    for (uint32_t s = 0; s < t->n_seg; s++)
-        if (seg_step(g, t, md, seg, s, n, first, hi, nch, ahead) != 0)
+    t->cp_pending = 0, t->pend_nc = 0, t->lp_layer = UINT32_MAX;
+    if (t->lp_used)
+        memset(t->lp_used, 0, (size_t)md->n_layer * 64u);
+    g_fill_s = g_rec_s = g_sub_s = g_stash_s = g_plan_s = 0;
+    g_fills = 0;
+    double w0 = gt_now();
+    for (uint32_t s = 0; s < t->n_seg; s++) {
+        if (seg_step(g, t, md, seg, s, n, first, hi, nch, ahead) != 0) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "gpu run_segments: failed s=%u n=%u layer_plan=%d "
+                        "lp_layer=%u\n",
+                        s, n, t->layer_plan, t->lp_layer);
             return -1;
+        }
+        lp_note(t, md, s, n);
+    }
+    if (t->lp_used && t->lp_prev) {
+        memcpy(t->lp_prev, t->lp_used, (size_t)md->n_layer * 64u);
+        if (getenv("JANAS_GPU_VERBOSE")) {
+            uint32_t tot = 0;
+            for (uint32_t l = 0; l < md->n_layer; l++)
+                for (uint32_t e = 0; e < md->n_expert; e++)
+                    tot += (t->lp_used[(size_t)l * 64u + (e >> 3)] >>
+                            (e & 7)) &
+                           1u;
+            fprintf(stderr, "gpu layer plan union: %u experts (%u a layer)\n",
+                    tot, tot / md->n_layer);
+        }
+    }
+    if (getenv("JANAS_GPU_VERBOSE"))
+        fprintf(stderr,
+                "gpu run_segments done n=%u: %.2fs total, fill %.2fs (%d), "
+                "plan %.2fs, record %.2fs, submit %.2fs, stash %.2fs\n",
+                n, gt_now() - w0, g_fill_s, g_fills, g_plan_s, g_rec_s, g_sub_s,
+                g_stash_s);
     return 0;
 }
 
@@ -951,12 +1174,53 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
 #define GT_CARRY 12
 static uint32_t carry(const struct janas_gpu_tok *t,
                       const struct janas_gpu_tok_model *md, uint32_t n,
-                      size_t *off, size_t *len, size_t *total)
+                      size_t *off, size_t *len, size_t *total, int ng)
 {
     uint32_t qd = md->n_head * md->hd, nc = 0;
     size_t big = md->dm > qd ? md->dm : qd,
            q = (size_t)n * big / JANAS_QK * 320, f = (size_t)n * md->dm * 4,
            p = (size_t)n * md->k * 4;
+    /* qwen4exp: the streams replace the residual's two buffers, and the
+       indexer's RoPE tables and the n-gram embeddings kept a block have to
+       reach the layers that read them */
+    if (md->hc) {
+        size_t o[GT_CARRY], l[GT_CARRY], at = 0;
+        uint32_t m = 0, need32 = 0;
+        for (uint32_t l = 0; l < md->n_layer; l++) {
+            const struct janas_gpu_tok_layer *ly = &md->layers[l];
+            need32 |= (uint32_t)(janas_g_x_in_32(ly->gate.type) ||
+                                 janas_g_x_in_32(ly->down.type) ||
+                                 janas_g_x_in_32(ly->sh_gate_w.type) ||
+                                 janas_g_x_in_32(ly->sh_down.type));
+        }
+        o[m] = t->o_res, l[m++] = (size_t)n * md->hc * md->dm * 4;
+        if (t->n_slot)
+            o[m] = t->o_xnf, l[m++] = f;
+        o[m] = t->o_q256, l[m++] = q;
+        if (need32 || t->n_slot) /* the experts' input: blocks of 32 too */
+            o[m] = t->o_q32, l[m++] = q;
+        o[m] = t->o_sh, l[m++] = f;
+        o[m] = t->o_pe, l[m++] = p;
+        o[m] = t->o_pw, l[m++] = p;
+        o[m] = t->o_shw, l[m++] = (size_t)n * 4;
+        o[m] = t->o_rope, l[m++] = (size_t)n * md->n_rot * 4;
+        o[m] = t->o_pos, l[m++] = JANAS_GT_POS_BYTES;
+        if (ng && md->ng_layer < md->n_layer && t->o_ngemb) {
+            o[m] = t->o_ngemb;
+            l[m++] = f;
+        }
+        if (md->ix_heads && t->o_ixrope) {
+            o[m] = t->o_ixrope;
+            l[m++] = ((size_t)n + n / md->ix_ratio + 2) * md->n_rot * 4;
+        }
+        for (uint32_t i = 0; i < m; i++) {
+            off[nc] = o[i];
+            len[nc++] = l[i];
+            at += (l[i] + 255) / 256 * 256;
+        }
+        *total = at;
+        return nc;
+    }
     size_t o[] = {t->o_x,  t->o_x1, t->o_q256, t->o_q32,  t->o_xnf, t->o_sh,
                   t->o_pe, t->o_pw, t->o_shw,  t->o_rope, t->o_pos},
            l[] = {f,
@@ -984,10 +1248,10 @@ static uint32_t carry(const struct janas_gpu_tok *t,
    block lb's back from there (lb >= 0), in one submission, waited for. */
 static int stash_move(struct janas_gpu *g, struct janas_gpu_tok *t,
                       const struct janas_gpu_tok_model *md, int sb, uint32_t sn,
-                      int lb, uint32_t ln)
+                      int lb, uint32_t ln, int save_ng, int load_ng)
 {
     size_t off[GT_CARRY], len[GT_CARRY], per = t->stash_per;
-    carry(t, md, t->stash_len, off, len, &per); /* each block's place */
+    carry(t, md, t->stash_len, off, len, &per, 1); /* each block's place */
     VkCommandBufferBeginInfo bb = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -1003,7 +1267,8 @@ static int stash_move(struct janas_gpu *g, struct janas_gpu_tok *t,
         if (b < 0)
             continue;
         size_t lo[GT_CARRY], ll[GT_CARRY], tot;
-        uint32_t nr = carry(t, md, k ? ln : sn, lo, ll, &tot);
+        uint32_t nr = carry(t, md, k ? ln : sn, lo, ll, &tot,
+                            k ? load_ng : save_ng);
         VkBufferCopy cp[GT_CARRY];
         size_t at = (size_t)b * per;
         for (uint32_t i = 0; i < nr; i++) {
@@ -1058,7 +1323,7 @@ int janas_gt_stash_make(struct janas_gpu *g, struct janas_gpu_tok *t,
                         uint32_t lmax)
 {
     size_t off[GT_CARRY], len[GT_CARRY], per;
-    carry(t, md, lmax, off, len, &per);
+    carry(t, md, lmax, off, len, &per, 1);
     t->stash_per = per;
     t->stash_len = lmax;
     if (t->stash.buf && t->stash.bytes >= per * nbk)
@@ -1086,7 +1351,12 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
     }
     int ahead =
         md->prefetch && (size_t)len[0] * md->k >= 4 * (size_t)md->n_expert;
-    t->cp_pending = 0, t->pend_nc = 0;
+    t->cp_pending = 0, t->pend_nc = 0, t->lp_layer = UINT32_MAX;
+    if (t->lp_used)
+        memset(t->lp_used, 0, (size_t)md->n_layer * 64u);
+    g_fill_s = g_rec_s = g_sub_s = g_stash_s = g_plan_s = 0;
+    g_fills = 0;
+    double w0 = gt_now();
     for (uint32_t s = 0; s < t->n_seg; s++)
         for (uint32_t b = 0; b < nbk; b++) {
             if (!s && in(ctx, b) != 0)
@@ -1095,11 +1365,16 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
             if (seg_step(g, t, md, seg[b], s, len[b], first, hi, nch[b],
                          ahead && !b) != 0)
                 return -1;
+            lp_note(t, md, s, len[b]);
             if (s + 1 == t->n_seg) { /* done: its outputs, the next back */
-                if (out(ctx, b) != 0 ||
-                    (b + 1 < nbk &&
-                     stash_move(g, t, md, -1, 0, (int)b + 1, len[b + 1]) != 0))
+                if (out(ctx, b) != 0)
                     return -1;
+                double z0 = gt_now();
+                if (b + 1 < nbk &&
+                    stash_move(g, t, md, -1, 0, (int)b + 1, len[b + 1],
+                               1, s <= md->ng_layer) != 0)
+                    return -1;
+                g_stash_s += gt_now() - z0;
                 continue;
             }
             /* this block aside, the next one back (block 0 again past the
@@ -1108,10 +1383,32 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
             int lb = b + 1 < nbk && !s ? -1 : nb;
             if (lb == (int)b)
                 continue;
+            double z0 = gt_now();
             if (stash_move(g, t, md, (int)b, len[b], lb,
-                           lb < 0 ? 0 : len[lb]) != 0)
+                           lb < 0 ? 0 : len[lb], s <= md->ng_layer,
+                           (s ? s - 1 : 0) <= md->ng_layer) != 0)
                 return -1;
+            g_stash_s += gt_now() - z0;
         }
+    if (t->lp_used && t->lp_prev) {
+        memcpy(t->lp_prev, t->lp_used, (size_t)md->n_layer * 64u);
+        if (getenv("JANAS_GPU_VERBOSE")) {
+            uint32_t tot = 0;
+            for (uint32_t l = 0; l < md->n_layer; l++)
+                for (uint32_t e = 0; e < md->n_expert; e++)
+                    tot += (t->lp_used[(size_t)l * 64u + (e >> 3)] >>
+                            (e & 7)) &
+                           1u;
+            fprintf(stderr, "gpu layer plan union: %u experts (%u a layer)\n",
+                    tot, tot / md->n_layer);
+        }
+    }
+    if (getenv("JANAS_GPU_VERBOSE"))
+        fprintf(stderr,
+                "gpu run_group done nbk=%u: %.2fs total, fill %.2fs (%d), "
+                "plan %.2fs, record %.2fs, submit %.2fs, stash %.2fs\n",
+                nbk, gt_now() - w0, g_fill_s, g_fills, g_plan_s, g_rec_s,
+                g_sub_s, g_stash_s);
     return 0;
 }
 

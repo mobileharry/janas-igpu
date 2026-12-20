@@ -76,6 +76,11 @@ int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t);
  */
 int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
                     const size_t *gpu_rows, size_t n);
+/* the same, the activations' conversion spread over the pool's threads */
+struct janas_pool;
+int janas_gpu_begin_pool(struct janas_gpu *g, struct janas_pool *pool,
+                         const struct janas_matvec_task *tasks,
+                         const size_t *gpu_rows, size_t n);
 
 /*
  * Experts on the GPU, bit for bit as the CPU computes them: for each expert

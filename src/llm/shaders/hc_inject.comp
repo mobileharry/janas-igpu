@@ -1,0 +1,91 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// qwen4exp's mix inject: up to four rows of Q8_0 weights over 64 vectors
+// in the q32 layout (blocks of 256 at uvec4 (v * xs + b) * 20). 128 threads:
+// 32 stage the weights (four rows, eight words), 128 stage the vectors'
+// quants as q80_mmq.comp does, then each thread two vectors of one row.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys; } p;
+
+const uint KS = 4u, BN = 64u, XB = 20u;
+struct ACache { int qs[8]; float d; };
+struct BCache { int qs[8]; float d; };
+shared ACache sa[KS * 4u];
+shared BCache sb[KS * BN];
+
+#define hword(W, off, i)                                                       \
+    (((off) & 2u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> 16) | ((W).v[((off) >> 2) + (i) + 1u] << 16) \
+         : (W).v[((off) >> 2) + (i)])
+
+void main()
+{
+    U1 W1 = U1(p.w);
+    U4 X = U4(p.x);
+    F Y = F(p.y);
+    uint id = gl_LocalInvocationID.x;
+    uint v0 = gl_WorkGroupID.y * BN;
+    uint ngroups = p.nb * 8u;
+    float sums[2] = float[2](0.0, 0.0);
+    for (uint g0 = 0u; g0 < ngroups; g0 += KS) {
+        if (id < 32u) {
+            uint r = id / 8u, w = id % 8u, rr = min(r, p.rows - 1u);
+            [[unroll]] for (uint k = 0u; k < KS; k++) {
+                uint g = g0 + k, off = (rr * ngroups + g) * 34u;
+                sa[k * 4u + r].qs[w] = int(hword(W1, off + 2u, w));
+                if (w == 0u)
+                    sa[k * 4u + r].d =
+                        unpackHalf2x16(hword(W1, off, 0u) & 0xffffu).x;
+            }
+        }
+        {
+            uint iqs = id % 2u, c = id / 2u, v = min(v0 + c, p.nv - 1u);
+            [[unroll]] for (uint k = 0u; k < KS; k++) {
+                uint g = g0 + k, b = g / 8u, j = g % 8u;
+                uint xo = (v * p.xs + b) * XB;
+                uvec4 q = X.v[xo + 2u * j + iqs];
+                sb[k * BN + c].qs[4u * iqs] = int(q.x);
+                sb[k * BN + c].qs[4u * iqs + 1u] = int(q.y);
+                sb[k * BN + c].qs[4u * iqs + 2u] = int(q.z);
+                sb[k * BN + c].qs[4u * iqs + 3u] = int(q.w);
+                if (iqs == 0u) {
+                    uvec4 dq = X.v[xo + 18u + j / 4u];
+                    uint dw = j % 4u == 0u ? dq.x : j % 4u == 1u ? dq.y
+                              : j % 4u == 2u ? dq.z : dq.w;
+                    sb[k * BN + c].d = uintBitsToFloat(dw);
+                }
+            }
+        }
+        barrier();
+        uint row = id % 4u, c0 = (id / 4u) * 2u;
+        for (uint k = 0u; k < KS; k++) {
+            ACache ca = sa[k * 4u + row];
+            [[unroll]] for (uint cc = 0u; cc < 2u; cc++) {
+                BCache cb = sb[k * BN + c0 + cc];
+                int q = 0;
+                [[unroll]] for (uint i = 0u; i < 8u; i++)
+                    q += dotPacked4x8EXT(ca.qs[i], cb.qs[i]);
+                sums[cc] += ca.d * cb.d * float(q);
+            }
+        }
+        barrier();
+    }
+    uint row = id % 4u, c0 = (id / 4u) * 2u;
+    if (row < p.rows)
+        [[unroll]] for (uint cc = 0u; cc < 2u; cc++) {
+            uint v = v0 + c0 + cc;
+            if (v < p.nv)
+                Y.v[v * p.ys + row] = sums[cc];
+        }
+}

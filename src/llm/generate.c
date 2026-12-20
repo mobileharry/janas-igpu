@@ -939,20 +939,29 @@ int janas_llm_session_prefill_step(struct janas_llm_session *s)
             return -1;
         if (gr == 0) {
             b = g;
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "prefill group ok n=%u pos=%u %.2fs\n", g, p,
+                        now() - t0);
         } else {
             if (b > most)
                 b = most;
             b = janas_llm_model_media_cut(m, p, b);
             b = ck_cut(s, p, b);
+            double f0 = now();
             if (janas_llm_model_forward(m, s->hist + p, b, p, s->logits, 0) !=
                 0)
                 return -1;
+            double f1 = now();
             /* the MTP block's rows: token t_{i+1} with hidden state h_i, at
                position i, so its attention sees the whole sequence */
             if (s->mtp && janas_llm_mtp_forward(m, s->hist + p + 1,
                                                 janas_llm_model_hidden(m), b, p,
                                                 NULL, 0) != 0)
                 return -1;
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "prefill block n=%u pos=%u fwd %.2fs mtp %.2fs\n", b,
+                        p, f1 - f0, now() - f1);
         }
         s->call_start = p;
         s->n_kv += b;

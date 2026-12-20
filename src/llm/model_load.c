@@ -1497,8 +1497,9 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         }
     }
     m->xq = malloc(B * dm / JANAS_QK * sizeof(*m->xq));
-    const char *p2 = getenv("JANAS_PRECISE_2PASS"), *cp = getenv("JANAS_CHUNK_PREFILL");
-    m->precise_2pass = p2 ? atoi(p2) > 0 : (cp && atoi(cp) > 0);
+    const char *p2 = getenv("JANAS_PRECISE_2PASS");
+    /* asked for only: the CPU path keeps the production single pass */
+    m->precise_2pass = p2 && atoi(p2) > 0;
     if (m->precise_2pass) {
         m->xq2 = malloc(B * dm / JANAS_QK * sizeof(*m->xq2));
         m->gate2 = out_alloc(m, P * ff * sizeof(float));

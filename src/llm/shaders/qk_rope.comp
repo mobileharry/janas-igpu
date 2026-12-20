@@ -41,7 +41,8 @@ layout(push_constant) uniform P {
                    bits, q in float - bits 7 and 8 their kind: 0
                    integers, 1 half floats, 2 bfloat16; bit 4: a ring;
                    bit 5: V is K; bit 6: V normalized; bit 9: values at
-                   four bits (kv_format.h Q4R) */
+                   four bits (kv_format.h Q4R); bit 10: q left in float
+                   with the eight-bit cache (precise attention) */
     uvec2 pos; /* the token's position, read at run time: row pos */
 } p;
 
@@ -217,6 +218,8 @@ shared uint sdh[16]; /* four-bit values: the groups' scales as halves */
 void main()
 {
     uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, hd = p.hd;
+    if ((p.flags & 2048u) != 0u) /* keys and values alone (the MTP's KV) */
+        h += p.n_head;
     F QKV = F(p.qkv), QN = F(p.qn), KN = F(p.kn), R = F(p.rope);
     bool isq = h < p.n_head;
     uint kh = isq ? 0u : h - p.n_head;
@@ -252,8 +255,9 @@ void main()
         sw[i] = r;
     }
     barrier();
-    if (isq && (p.flags & 8u) != 0u) {
-        /* keys at sixteen bits: the scores over q as it is */
+    if (isq && (p.flags & (8u | 1024u)) != 0u) {
+        /* keys at sixteen bits, or the precise attention's float scores
+           on the eight-bit cache: q left as it is */
         for (uint i = t; i < hd; i += 128u)
             QKV.v[o + i] = sw[i];
         return;

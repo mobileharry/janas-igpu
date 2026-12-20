@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// The Gated DeltaNet recurrence of a long prompt block in chunks, as
+// inferzero's gdn_chunk (kernels/ops_gdn.cl): per value head h and two
+// workgroups of 64 state rows, the state rows (128 rows of 128 key numbers,
+// kept at sixteen bits between calls) are updated a chunk of GCH tokens at
+// a time instead of a token at a time. Each row is held by four threads
+// (a quarter of its key numbers each); the chunk's k and q rows, the
+// triangular A and P and the gates sit in shared memory.
+//   A[l][m] = beta_l exp(lg_l - lg_m) (k_l . k_m), m < l
+//   P[i][l] = exp(lg_i - lg_l) (q_i . k_l), l <= i
+//   d_i = beta_i (v_i - exp(lg_i) S k_i) - sum_{m<i} A[i][m] d_m
+//   o_i = exp(lg_i) S q_i + sum_{l<=i} P[i][l] d_l
+//   S = exp(lg_n) S + sum_l exp(lg_n - lg_l) d_l k_l^T
+// Same inputs and outputs as gdn_rec.comp (co: q|k|v, att: n rows of nv ds,
+// bd: n rows of 2 nv: beta then the multiplicative decay); only calls with
+// no replayed tokens use it.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 co, att, state, pos, lb, ld, bd;
+    uint cc, nv, nkh, n, hs, so, vmap_mod;
+    float scale;
+} p;
+
+const uint GCH = 16u;
+shared float Ks[GCH * 128u], Qs[GCH * 128u];
+shared float SmA[GCH * GCH], SmP[GCH * GCH];
+shared float lg[GCH], bt[GCH];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x / 2u, hf = gl_WorkGroupID.x % 2u;
+    uint r = hf * 64u + t / 4u, qq = t % 4u, k0 = qq * 32u;
+    uint kd = p.nkh * 128u;
+    uint g = p.vmap_mod != 0u ? h % p.nkh : h / (p.nv / p.nkh);
+    RP PS = RP(p.pos);
+    U S = U(p.state);
+    uint base = (h * 128u + r) * 128u + k0;
+    uint sw = (PS.v[1] * p.hs + p.so + base) / 2u;
+    float s[32];
+    for (uint i = 0; i < 16u; i++) {
+        vec2 f = unpackHalf2x16(S.v[sw + i]);
+        s[2u * i] = f.x;
+        s[2u * i + 1u] = f.y;
+    }
+    R CO = R(p.co);
+    for (uint c0 = 0; c0 < p.n; c0 += GCH) {
+        uint n = min(GCH, p.n - c0);
+        for (uint e = t; e < GCH * 128u; e += 256u) {
+            uint i = e / 128u, k = e % 128u;
+            bool inp = i < n;
+            uint row = (c0 + (inp ? i : 0u)) * p.cc;
+            Ks[i * 128u + k] = inp ? CO.v[row + kd + g * 128u + k] : 0.0;
+            Qs[i * 128u + k] = inp ? CO.v[row + g * 128u + k] : 0.0;
+        }
+        if (t < GCH) {
+            float ld = 0.0, b = 0.0;
+            if (t < n) {
+                uint gi = (c0 + t) * 2u * p.nv + h;
+                b = R(p.bd).v[gi];
+                ld = log(max(R(p.bd).v[gi + p.nv], 1e-30));
+            }
+            lg[t] = ld;
+            bt[t] = b;
+        }
+        barrier();
+        if (t == 0u)
+            for (uint i = 1u; i < GCH; i++)
+                lg[i] += lg[i - 1u];
+        barrier();
+        for (uint e = t; e < GCH * GCH; e += 256u) {
+            uint l = e / GCH, m = e % GCH;
+            float kk = 0.0, qk = 0.0;
+            if (m <= l && l < n) {
+                for (uint k = 0u; k < 128u; k++) {
+                    kk = fma(Ks[l * 128u + k], Ks[m * 128u + k], kk);
+                    qk = fma(Qs[l * 128u + k], Ks[m * 128u + k], qk);
+                }
+            }
+            float rr = m <= l && l < n ? exp(lg[l] - lg[m]) : 0.0;
+            SmA[l * GCH + m] = m < l ? bt[l] * rr * kk : 0.0;
+            SmP[l * GCH + m] = rr * qk;
+        }
+        barrier();
+        float d[GCH];
+        for (uint i = 0u; i < GCH; i++) {
+            float pk = 0.0;
+            for (uint k = 0u; k < 32u; k++)
+                pk = fma(Ks[i * 128u + k0 + k], s[k], pk);
+            pk = subgroupClusteredAdd(pk, 4u);
+            float v = i < n ? CO.v[(c0 + i) * p.cc + 2u * kd + h * 128u + r]
+                            : 0.0;
+            float e = bt[i] * (v - exp(lg[i]) * pk);
+            for (uint m = 0u; m < i; m++)
+                e = fma(-SmA[i * GCH + m], d[m], e);
+            d[i] = e;
+        }
+        for (uint i = 0u; i < GCH; i++) {
+            float pq = 0.0;
+            for (uint k = 0u; k < 32u; k++)
+                pq = fma(Qs[i * 128u + k0 + k], s[k], pq);
+            pq = subgroupClusteredAdd(pq, 4u);
+            float acc = exp(lg[i]) * pq;
+            for (uint l = 0u; l <= i; l++)
+                acc = fma(SmP[i * GCH + l], d[l], acc);
+            if (qq == 0u && i < n)
+                W(p.att).v[(c0 + i) * p.nv * 128u + h * 128u + r] =
+                    acc * p.scale;
+        }
+        float lgn = lg[n - 1u], gn = exp(lgn);
+        for (uint l = 0u; l < GCH; l++)
+            d[l] *= l < n ? exp(lgn - lg[l]) : 0.0;
+        for (uint k = 0u; k < 32u; k++) {
+            float a = gn * s[k];
+            for (uint l = 0u; l < GCH; l++)
+                a = fma(d[l], Ks[l * 128u + k0 + k], a);
+            s[k] = a;
+        }
+        barrier();
+    }
+    uint dw = (PS.v[2] * p.hs + p.so + base) / 2u;
+    for (uint i = 0u; i < 16u; i++)
+        S.v[dw + i] = packHalf2x16(vec2(s[2u * i], s[2u * i + 1u]));
+}

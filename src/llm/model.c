@@ -518,8 +518,11 @@ static int long_prompt_on(const struct janas_llm_model *m, uint32_t n,
 {
     static int off = -1;
     if (off < 0) {
-        const char *e = getenv("JANAS_GPU_LONG");
-        off = e && atoi(e) <= 0;
+        const char *e = getenv("JANAS_GPU_LONG"),
+                   *c = getenv("JANAS_CHUNK_PREFILL");
+        /* the chunk prefill path's blocks are all the GPU's: its probe of
+           the CPU's way would cost a whole block of the CPU's time */
+        off = e ? atoi(e) <= 0 : (c && atoi(c) > 0);
     }
     (void)pos0;
     /* the whole pass asked for (JANAS_GPU_TOKEN=1): as asked */
@@ -1088,9 +1091,11 @@ uint32_t janas_llm_model_group_max(const struct janas_llm_model *m)
     return group_blocks(m) * m->blk;
 }
 
-/* janas_m_gpu_group's rows: the embeddings X's, their RoPE tables made */
+/* janas_m_gpu_group's rows: the embeddings X's, their RoPE tables made,
+   qwen4exp's n-gram embeddings and its indexer's RoPE tables too */
 struct gpu_rows {
     struct janas_llm_model *m;
+    const int32_t *tokens;
     const float *X;
     uint32_t pos0;
 };
@@ -1098,22 +1103,28 @@ struct gpu_rows {
 static int gpu_rows(void *ctx, uint32_t r0, uint32_t c, const float **x)
 {
     struct gpu_rows *q = ctx;
-    set_rope(q->m, c, q->pos0 + r0);
-    *x = q->X + (size_t)r0 * q->m->d_model;
+    struct janas_llm_model *m = q->m;
+    set_rope(m, c, q->pos0 + r0);
+    if (m->hc_n && m->ng_layer < m->n_layer) {
+        if (janas_m_hc_ng_begin(m, q->tokens + r0, c, q->pos0 + r0) != 0)
+            return -1;
+        m->cur->ng_hi = q->pos0 + r0 + c;
+    }
+    if (m->gtok_md.ix_heads)
+        janas_m_qsa_rope(m, m->gtok_ix_rope, q->pos0 + r0, c);
+    *x = q->X + (size_t)r0 * m->d_model;
     return 0;
 }
 
 /* JANAS_HC_LAYER_MAJOR=1: qwen4exp's prompt goes layer by layer over the
-   group's blocks on the CPU path (model.c's forward_group loop: each layer's
-   experts read once for the group), as inferzero's forward_layer_major
-   orders a long prompt; default keeps the GPU whole pass's block order. */
+   group's blocks on the CPU path (model.c's forward_group loop), for A/B;
+   otherwise the GPU's whole pass takes the group layer by layer too. */
 static int hc_layer_major_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("JANAS_HC_LAYER_MAJOR"),
-                   *c = getenv("JANAS_CHUNK_PREFILL");
-        on = (e && atoi(e) > 0) || (c && atoi(c) > 0);
+        const char *e = getenv("JANAS_HC_LAYER_MAJOR");
+        on = e && atoi(e) > 0;
     }
     return on;
 }
@@ -1122,20 +1133,22 @@ static int hc_layer_major_on(void)
    rings and the recurrent states' logs written and each block's MTP rows
    (cb) made; 1 the whole pass not for it (the CPU's loop); 2 the whole
    pass's, block by block; -1 failed. */
-static int gpu_group(struct janas_llm_model *m, const float *X, uint32_t n,
-                     uint32_t pos0, float *logits,
+static int gpu_group(struct janas_llm_model *m, const int32_t *tokens,
+                     const float *X, uint32_t n, uint32_t pos0, float *logits,
                      int (*cb)(void *ctx, uint32_t row0, uint32_t nb),
                      void *ctx)
 {
     uint32_t dm = m->d_model, L = m->blk;
+    size_t hw = m->hc_n ? m->hc_n : 1;
     if (m->hc_n && hc_layer_major_on())
         return 1;
     float *H = NULL;
     if (m->mtp || m->asst) {
-        if (!(H = malloc(sizeof(float) * n * dm)))
+        if (!(H = malloc(sizeof(float) * n * hw * dm)))
             return 1;
     }
-    struct gpu_rows q = {.m = m, .X = X, .pos0 = pos0};
+    struct gpu_rows q = {
+        .m = m, .tokens = tokens, .X = X, .pos0 = pos0};
     int rc = janas_m_gpu_group(m, n, pos0, gpu_rows, &q, logits, H);
     if (rc != 0) {
         free(H);
@@ -1152,11 +1165,15 @@ static int gpu_group(struct janas_llm_model *m, const float *X, uint32_t n,
     /* each block's hidden states, then the caller's rows */
     for (uint32_t r0 = 0; rc == 0 && r0 < n; r0 += L) {
         uint32_t c = n - r0 < L ? n - r0 : L;
-        if (H)
-            memcpy(m->hid, H + (size_t)r0 * dm, sizeof(float) * c * dm);
+        if (H && cb)
+            m->hid_ext = H + (size_t)r0 * hw * dm;
+        else if (H)
+            memcpy(m->hid, H + (size_t)r0 * hw * dm,
+                   sizeof(float) * c * hw * dm);
         if (cb && cb(ctx, r0, c) != 0)
             rc = -1;
     }
+    m->hid_ext = NULL;
     free(H);
     return rc;
 }
@@ -1193,8 +1210,16 @@ int janas_llm_model_forward_group(
        block */
     if (n <= B || n > group_blocks(m) * B || pos0 + n > m->n_ctx ||
         (m->cur && m->cur->n_media) || m->eg ||
-        (m->a->rec && rec_check(m->cur, pos0)))
+        (m->a->rec && rec_check(m->cur, pos0))) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr,
+                    "janas: forward_group not taken: n=%u B=%u gb=%u pos=%u "
+                    "ctx=%u media=%d eg=%d recchk=%d\n",
+                    n, B, group_blocks(m), pos0, m->n_ctx,
+                    m->cur ? m->cur->n_media : 0, m->eg != NULL,
+                    m->a->rec ? rec_check(m->cur, pos0) : 0);
         return 1;
+    }
     for (uint32_t j = 0; j < n; j++)
         if (tokens[j] < 0 || (uint32_t)tokens[j] >= m->n_vocab)
             return -1;
@@ -1207,11 +1232,9 @@ int janas_llm_model_forward_group(
     int npu = janas_m_npu_takes(m, B);
     if (npu && !hd)
         return 1;
-    float *X = malloc(sizeof(float) * n * dm),
-          *R = hd ? malloc(sizeof(float) * n * hd) : NULL;
-    if (!X || (hd && !R)) {
+    float *X = malloc(sizeof(float) * n * dm), *R = NULL;
+    if (!X) {
         free(X);
-        free(R);
         return 1;
     }
     m->fwd_pos0 = pos0;
@@ -1233,6 +1256,11 @@ int janas_llm_model_forward_group(
         rec_begin(m, m->cur, pos0);
     float *sx = m->x, *sr = m->hc_res;
     uint32_t nb = (n + B - 1) / B;
+    if (npu && hd && !(R = malloc(sizeof(float) * n * hd))) {
+        m->n_parts = 0;
+        free(X);
+        return 1;
+    }
     if (npu && janas_m_gtok_host(m, 1) != 0) { /* the GPU's newer state */
         m->n_parts = 0;
         free(X);
@@ -1242,7 +1270,7 @@ int janas_llm_model_forward_group(
     /* the NPU's or the GPU's whole pass where it takes the prompt: there,
        layer by layer too */
     int rc = npu ? npu_group(m, tokens, X, R, n, pos0)
-                 : gpu_group(m, X, n, pos0, logits, cb, ctx);
+                 : gpu_group(m, tokens, X, n, pos0, logits, cb, ctx);
     if (npu && rc == 0)
         goto ends; /* the layers done: each block's end */
     if (npu && rc == -1)
@@ -1262,6 +1290,11 @@ int janas_llm_model_forward_group(
         free(X);
         free(R);
         return -1;
+    }
+    if (hd && !(R = malloc(sizeof(float) * n * hd))) {
+        m->n_parts = 0;
+        free(X);
+        return 1;
     }
     if (hd)
         for (uint32_t b = 0; b < nb; b++) {
@@ -1410,7 +1443,7 @@ int janas_llm_model_rewind_ok(const struct janas_llm_model *m, uint32_t n)
 
 const float *janas_llm_model_hidden(const struct janas_llm_model *m)
 {
-    return m->hid;
+    return m->hid_ext ? m->hid_ext : m->hid;
 }
 
 uint32_t janas_llm_model_hidden_width(const struct janas_llm_model *m)
@@ -1671,8 +1704,14 @@ int janas_llm_mtp_forward(struct janas_llm_model *m, const int32_t *tokens,
                 return -1;
         } else {
             set_rope(m, n, pos0);
-            if (janas_m_hc_mtp(m, hidden, n, pos0, first) != 0)
+            int g = janas_m_hc_mtp(m, hidden, n, pos0, first, logits,
+                                   all_logits);
+            if (g < 0)
                 return -1;
+            if (g == 1) {
+                m->phase[JANAS_PH_QKV] += now() - ta;
+                return 0;
+            }
         }
         m->phase[JANAS_PH_QKV] += now() - ta;
         if (!logits)

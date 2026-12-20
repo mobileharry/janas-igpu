@@ -151,8 +151,39 @@ int janas_g_make_stage(struct janas_gpu *g, struct stage *s, size_t bytes,
     if (g->vkAllocateMemory(g->dev, &ai, NULL, &s->mem) != VK_SUCCESS ||
         g->vkBindBufferMemory(g->dev, s->buf, s->mem, 0) != VK_SUCCESS ||
         g->vkMapMemory(g->dev, s->mem, 0, VK_WHOLE_SIZE, 0, (void **)&s->map) !=
-            VK_SUCCESS)
+            VK_SUCCESS) {
+        if (getenv("JANAS_GPU_VERBOSE")) {
+            fprintf(stderr,
+                    "gpu stage %zu MiB (req %llu): allocate/bind/map failed, "
+                    "type %d\n",
+                    bytes >> 20, (unsigned long long)req.size, t);
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT bb = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 mp2 = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                .pNext = &bb};
+            PFN_vkGetPhysicalDeviceMemoryProperties2 gp2 =
+                g->gipa ? (PFN_vkGetPhysicalDeviceMemoryProperties2)g->gipa(
+                              g->inst,
+                              "vkGetPhysicalDeviceMemoryProperties2")
+                        : NULL;
+            if (gp2)
+                gp2(g->pd, &mp2);
+            for (uint32_t h = 0;
+                 h < g->mp.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++) {
+                size_t fr = janas_g_heap_free(g, h);
+                fprintf(stderr,
+                        "  heap %u: %llu MiB, flags %#x, free %s%zu MiB "
+                        "(budget %llu usage %llu MiB)\n",
+                        h, (unsigned long long)(g->mp.memoryHeaps[h].size >> 20),
+                        (unsigned)g->mp.memoryHeaps[h].flags,
+                        fr == SIZE_MAX ? "?" : "", fr == SIZE_MAX ? 0 : fr >> 20,
+                        (unsigned long long)(bb.heapBudget[h] >> 20),
+                        (unsigned long long)(bb.heapUsage[h] >> 20));
+            }
+        }
         return -1;
+    }
     s->addr = janas_g_buffer_address(g, s->buf);
     s->bytes = bytes;
     if (getenv("JANAS_GPU_VERBOSE"))
@@ -624,8 +655,12 @@ int janas_g_copy_asked(void)
    by group (q4k_mmq.comp, q6k_mmq.comp) */
 static int tiles_exact(void)
 {
-    const char *e = getenv("JANAS_GPU_TILES_EXACT");
-    return !e || atoi(e) != 0;
+    const char *e = getenv("JANAS_GPU_TILES_EXACT"),
+               *c = getenv("JANAS_CHUNK_PREFILL");
+    if (e)
+        return atoi(e) != 0;
+    /* the chunk prefill's fast tiles: within its perplexity gate */
+    return !(c && atoi(c) > 0);
 }
 
 /* An NVIDIA card through CUDA's driver (hip 0) or an AMD one through HIP
@@ -1934,12 +1969,19 @@ int janas_g_make_local(struct janas_gpu *g, struct stage *s, size_t bytes)
     if (t < 0 ||
         g->vkAllocateMemory(g->dev, &ai, NULL, &s->mem) != VK_SUCCESS ||
         g->vkBindBufferMemory(g->dev, s->buf, s->mem, 0) != VK_SUCCESS) {
+        if (getenv("JANAS_GPU_VERBOSE"))
+            fprintf(stderr,
+                    "gpu local %zu MiB failed (total %zu MiB, type %d)\n",
+                    bytes >> 20, g->local_bytes >> 20, t);
         g->vkDestroyBuffer(g->dev, s->buf, NULL);
         if (s->mem)
             g->vkFreeMemory(g->dev, s->mem, NULL);
         memset(s, 0, sizeof(*s));
         return -1;
     }
+    if (getenv("JANAS_GPU_VERBOSE"))
+        fprintf(stderr, "gpu local %zu MiB ok: total %zu MiB, type %d\n",
+                bytes >> 20, g->local_bytes >> 20, t);
     g->local_bytes += req.size;
     s->local = req.size;
     s->addr = janas_g_buffer_address(g, s->buf);
@@ -2402,8 +2444,37 @@ int janas_g_x_in_32(int type)
     return type == JANAS_Q8_0 || b32_kind(type) >= 0;
 }
 
-int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
-                    const size_t *gpu_rows, size_t n)
+struct cv_job {
+    uint8_t *dst;
+    const struct janas_block_q8k *x;
+    size_t xs, nv, nb;
+    int k32;
+};
+
+static void cv_worker(void *arg, int tid, int nt)
+{
+    struct cv_job *j = arg;
+    _Alignas(64) uint8_t blk[GPU_BLOCK] = {0};
+    for (size_t v = (size_t)tid; v < j->nv; v += (size_t)nt)
+        for (size_t b = 0; b < j->nb; b++) {
+            const struct janas_block_q8k *s = j->x + v * j->xs + b;
+            if (j->k32) {
+                memcpy(blk, s->qs32, JANAS_QK);
+                memcpy(blk + JANAS_QK, s->bsums32, sizeof(s->bsums32));
+                memcpy(blk + JANAS_QK + sizeof(s->bsums32), s->d32,
+                       sizeof(s->d32));
+            } else {
+                memcpy(blk, s->qs, JANAS_QK);
+                memcpy(blk + JANAS_QK, s->bsums, sizeof(s->bsums));
+                memcpy(blk + JANAS_QK + sizeof(s->bsums), &s->d, sizeof(float));
+            }
+            memcpy(j->dst + (v * j->nb + b) * GPU_BLOCK, blk, GPU_BLOCK);
+        }
+}
+
+static int gpu_begin_impl(struct janas_gpu *g, struct janas_pool *pool,
+                          const struct janas_matvec_task *tasks,
+                          const size_t *gpu_rows, size_t n)
 {
     if (g && g->cuda)
         return janas_cuda_begin(g->cuda, tasks, gpu_rows, n);
@@ -2445,7 +2516,12 @@ int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
             if (n_xc == MAX_XCACHE || x_used + bytes > X_STAGE_BYTES)
                 return -1;
             double tc = g->verbose ? now() : 0;
-            convert_x(g->xs.map + x_used, t->x, xs, nv, nb, k32);
+            if (pool && nv * nb > 1024) {
+                struct cv_job cj = {g->xs.map + x_used, t->x, xs, nv, nb,
+                                    k32};
+                janas_pool_run(pool, cv_worker, &cj);
+            } else
+                convert_x(g->xs.map + x_used, t->x, xs, nv, nb, k32);
             if (g->verbose)
                 g->t_conv += now() - tc;
             xc[k].x = t->x;
@@ -2527,6 +2603,19 @@ int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
     }
     g->busy = 1;
     return 0;
+}
+
+int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
+                    const size_t *gpu_rows, size_t n)
+{
+    return gpu_begin_impl(g, NULL, tasks, gpu_rows, n);
+}
+
+int janas_gpu_begin_pool(struct janas_gpu *g, struct janas_pool *pool,
+                         const struct janas_matvec_task *tasks,
+                         const size_t *gpu_rows, size_t n)
+{
+    return gpu_begin_impl(g, pool, tasks, gpu_rows, n);
 }
 
 /* Push constants of the activation shader. */
@@ -2685,6 +2774,14 @@ int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
                         const struct janas_matvec_task *t, size_t rows,
                         VkDeviceAddress xa, VkDeviceAddress ya, size_t ys)
 {
+    return janas_g_record_task_q2(g, bound, t, rows, xa, ya, ys, 0);
+}
+
+int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
+                           const struct janas_matvec_task *t, size_t rows,
+                           VkDeviceAddress xa, VkDeviceAddress ya, size_t ys,
+                           uint32_t q2off)
+{
     VkPipeline want = t->type == JANAS_Q6_K     ? g->pipe6
                       : t->type == JANAS_Q6_K_P ? g->pipe6p
                       : t->type == JANAS_Q5_K   ? g->pipe5
@@ -2835,7 +2932,8 @@ int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
                       .nv = (uint32_t)nv,
                       .xs = (uint32_t)xnb,
                       .ys = (uint32_t)ys,
-                      .tail = tail};
+                      .tail = tail,
+                      .q2off = q2off};
     janas_g_push_addr(pc.w, wa);
     janas_g_push_addr(pc.x, xa);
     janas_g_push_addr(pc.y, ya);
@@ -3427,7 +3525,7 @@ int janas_gpu_dense_mm(struct janas_gpu *g, int bf16, const void *w,
     g->vkCmdPushConstants(g->cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(pc), &pc);
     g->vkCmdDispatch(g->cb, (uint32_t)((rows + 63) / 64),
-                     (uint32_t)((n + 63) / 64), 1);
+                     (uint32_t)((n + 127) / 128), 1);
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                           .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                           .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
@@ -3640,7 +3738,7 @@ void janas_gpu_matvec_group(struct janas_gpu *g, struct janas_pool *pool,
     int spin = janas_pool_get_spin(pool);
     if (g->nospin)
         janas_pool_set_spin(pool, 0);
-    int rb = any == 0 ? -1 : janas_gpu_begin(g, tasks, gpu_rows, n);
+    int rb = any == 0 ? -1 : janas_gpu_begin_pool(g, pool, tasks, gpu_rows, n);
     if (g->nospin)
         janas_pool_set_spin(pool, spin);
     if (rb != 0) {
@@ -3798,6 +3896,18 @@ int janas_gpu_begin(struct janas_gpu *g, const struct janas_matvec_task *tasks,
                     const size_t *gpu_rows, size_t n)
 {
     (void)g;
+    (void)tasks;
+    (void)gpu_rows;
+    (void)n;
+    return -1;
+}
+
+int janas_gpu_begin_pool(struct janas_gpu *g, struct janas_pool *pool,
+                         const struct janas_matvec_task *tasks,
+                         const size_t *gpu_rows, size_t n)
+{
+    (void)g;
+    (void)pool;
     (void)tasks;
     (void)gpu_rows;
     (void)n;

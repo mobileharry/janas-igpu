@@ -49,6 +49,8 @@ struct srv_config {
                                   in place of the model's, or NULL */
     int thinking;         /* reasoning when a request does not say: 1, 0, or -1
                              for the model's own default */
+    int force_thinking;   /* when set (1/0), overrides the request's own
+                             reasoning_effort / enable_thinking; -1 leaves it */
     int reasoning_budget; /* the longest reasoning when a request does not
                              say, in tokens: -1 no limit (default), 0 none */
     const char *embed_path; /* the embedding model, or NULL */

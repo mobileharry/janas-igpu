@@ -108,6 +108,8 @@ static void usage(FILE *f)
         "  --think on|off    reasoning before replying, for models that do\n"
         "                    it, when a request does not say (default: the\n"
         "                    model's own)\n"
+        "  --think-force on|off  force reasoning on or off even when a request\n"
+        "                    asks otherwise (default: follow the request)\n"
         "  --sampling JSON   the sampling of the requests that do not say,\n"
         "                    as a request's own fields: '{\"temperature\":\n"
         "                    0.6, \"top_p\": 0.95, \"dry_multiplier\": 0.8}'\n"
@@ -237,6 +239,7 @@ static const char *const OPTIONS[] = {"--help",
                                       "--quality",
                                       "--kv",
                                       "--think",
+                                      "--think-force",
                                       "--embedding-model",
                                       "--speech-model",
                                       "--vad-model",
@@ -412,6 +415,7 @@ int main(int argc, char **argv)
     c->max_connections = 64;
     c->api_key = getenv("JANAS_API_KEY");
     c->thinking = -1;
+    c->force_thinking = -1;
     c->reasoning_budget = -1;
     c->mcp_policy.public_only = 1;
     for (int i = 1; i < argc; i++) {
@@ -469,6 +473,9 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--think")) {
             static const char *const on_off[] = {"off", "on"};
             c->thinking = choice(argc, argv, &i, on_off, 2);
+        } else if (!strcmp(a, "--think-force")) {
+            static const char *const on_off[] = {"off", "on"};
+            c->force_thinking = choice(argc, argv, &i, on_off, 2);
         } else if (!strcmp(a, "--sampling")) {
             char why[600];
             if (srv_sampling_defaults(arg(argc, argv, &i), why, sizeof why) !=

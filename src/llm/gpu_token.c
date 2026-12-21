@@ -1906,7 +1906,8 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
        the host's memory (the indexer's keys stay what the GPU writes),
        not Gemma 4's tables, the rotated basis or the profile's timestamps */
     if (!t || g->busy || g->broken || !md->n_expert || md->ple_dim ||
-        md->n_rot_swa || md->hd_block || t->qp || nbk < 2 ||
+        md->n_rot_swa || md->hd_block || t->qp || nbk < 1 ||
+        (nbk == 1 && pos && pos[0] == 0) ||
         nbk > JANAS_GT_GROUP_MAX ||
         ((md->hc || md->ix_heads) && t->local) ||
         (md->n_rec && (replay > JANAS_GPU_TOK_MAX_REPLAY ||

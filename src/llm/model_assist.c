@@ -276,10 +276,12 @@ int janas_m_assist_load(struct janas_llm_model *m, const char *path,
     uint32_t s_full = m->layers[m->n_layer - 1].slot,
              s_swa = m->layers[m->n_layer - 2].slot;
     int n_thr = janas_pool_size(m->compute);
-    a->attn = janas_attn_create(a->n_head, m->n_head_kv, m->head_dim,
-                                m->kv_cap[s_full], n_thr, attn_scores);
-    a->attn_swa = janas_attn_create(a->n_head, m->n_kv_swa, m->head_swa,
-                                    m->kv_cap[s_swa], n_thr, attn_scores);
+    a->attn = janas_attn_create_ex(a->n_head, m->n_head_kv, m->head_dim,
+                                   m->kv_cap[s_full], n_thr, attn_scores,
+                                   m->long_ctx);
+    a->attn_swa = janas_attn_create_ex(
+        a->n_head, m->n_kv_swa, m->head_swa, m->kv_cap[s_swa], n_thr,
+        attn_scores, m->long_ctx);
     if (!a->attn || !a->attn_swa)
         return fail(err, err_len, path, "out of memory");
     janas_attn_set_kv(a->attn, m->kt, m->vt);

@@ -65,6 +65,11 @@ size_t janas_attn_part_bytes(uint32_t n_head, uint32_t n_head_kv,
 struct janas_attn *janas_attn_create(uint32_t n_head, uint32_t n_head_kv,
                                      uint32_t head_dim, uint32_t n_ctx,
                                      int n_threads, int scores);
+/* As janas_attn_create; lazy reserves the partial buffer and commits its
+   chunks on demand (long-context profiles). */
+struct janas_attn *janas_attn_create_ex(uint32_t n_head, uint32_t n_head_kv,
+                                        uint32_t head_dim, uint32_t n_ctx,
+                                        int n_threads, int scores, int lazy);
 void janas_attn_destroy(struct janas_attn *a);
 
 /* The scale of the scores, 1 / sqrt(head_dim) until set (Gemma 4: 1, its

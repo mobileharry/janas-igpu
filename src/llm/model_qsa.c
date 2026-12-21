@@ -30,6 +30,7 @@
 
 #include "attention.h"
 #include "common/aligned.h"
+#include "common/lazy.h"
 #include "common/pool.h"
 #include "jmath.h"
 #include "kv_format.h"
@@ -151,10 +152,20 @@ int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s)
     size_t ctx = m->n_ctx, d = m->ix_dim,
            nbk = (ctx + m->ix_ratio - 1) / m->ix_ratio;
     /* on whole pages: the GPU's whole token imports the model's own
-       (model_gpu.c) */
-    s->ix_raw = janas_aligned_alloc(
-        4096, ((size_t)m->n_attn * ctx * d * sizeof(uint16_t) + 4095) &
-                  ~(size_t)4095);
+       (model_gpu.c). In the 128K shared-host profile, the raw-key array is
+       host-only (the GPU writes a ring); reserve it and commit used rows on
+       demand. */
+    s->ix_raw_bytes = ((size_t)m->n_attn * ctx * d * sizeof(uint16_t) + 4095) &
+                      ~(size_t)4095;
+    s->ix_raw_lazy = 0;
+    s->ix_raw_hi = 0;
+    if (m->long_ctx && m->gpu && !m->gpu_off &&
+        janas_gpu_shares_host(m->gpu)) {
+        s->ix_raw = janas_lazy_reserve(s->ix_raw_bytes);
+        s->ix_raw_lazy = s->ix_raw != NULL;
+    }
+    if (!s->ix_raw)
+        s->ix_raw = janas_aligned_alloc(4096, s->ix_raw_bytes);
     s->ix_pool = janas_aligned_alloc(
         4096,
         ((size_t)m->n_attn * nbk * d * sizeof(float) + 4095) & ~(size_t)4095);
@@ -163,10 +174,43 @@ int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s)
 
 void janas_m_qsa_seq_free(struct janas_seq *s)
 {
-    janas_aligned_free(s->ix_raw);
+    if (!s)
+        return;
+    if (s->ix_raw_lazy)
+        janas_lazy_release(s->ix_raw, s->ix_raw_bytes);
+    else
+        janas_aligned_free(s->ix_raw);
     janas_aligned_free(s->ix_pool);
     s->ix_raw = NULL;
     s->ix_pool = NULL;
+    s->ix_raw_lazy = 0;
+    s->ix_raw_hi = 0;
+    s->ix_raw_bytes = 0;
+}
+
+/* Commit the raw keys' rows [0, end) for every attention layer. A no-op for
+   a fully allocated sequence. */
+int janas_m_qsa_seq_commit(struct janas_llm_model *m, struct janas_seq *s,
+                           uint32_t end)
+{
+    if (!m || !s || !s->ix_raw_lazy || end <= s->ix_raw_hi)
+        return 0;
+    if (end > m->n_ctx)
+        end = m->n_ctx;
+    size_t d = m->ix_dim, old = s->ix_raw_hi;
+    for (uint32_t sl = 0; sl < m->n_attn; sl++) {
+        size_t base = (size_t)sl * m->n_ctx * d * sizeof(uint16_t);
+        size_t off = base + old * d * sizeof(uint16_t);
+        size_t len = (size_t)(end - old) * d * sizeof(uint16_t);
+        if (off >= s->ix_raw_bytes)
+            continue;
+        if (off + len > s->ix_raw_bytes)
+            len = s->ix_raw_bytes - off;
+        if (janas_lazy_commit(s->ix_raw, off, len) != 0)
+            return -1;
+    }
+    s->ix_raw_hi = end;
+    return 0;
 }
 
 void janas_m_qsa_free(struct janas_llm_model *m)
@@ -238,6 +282,8 @@ static void pool_block(struct janas_llm_model *m, struct janas_seq *sq,
 
 void janas_m_qsa_restore(struct janas_llm_model *m, uint32_t n)
 {
+    if (janas_m_qsa_seq_commit(m, m->cur, n) != 0)
+        return;
     for (uint32_t l = 0; m->ix_heads && l < m->n_layer; l++)
         if (m->layers[l].ix_q)
             for (uint32_t b = 0; (b + 1) * m->ix_ratio <= n; b++)
@@ -251,6 +297,8 @@ void janas_m_qsa_shift(struct janas_llm_model *m, uint32_t keep, uint32_t drop,
                        uint32_t n_kv)
 {
     if (!m->ix_heads)
+        return;
+    if (janas_m_qsa_seq_commit(m, m->cur, n_kv) != 0)
         return;
     uint32_t d = m->ix_dim, r = m->ix_ratio, n = n_kv - drop;
     for (uint32_t l = 0; l < m->n_layer; l++) {
@@ -853,6 +901,8 @@ void janas_m_qsa_keys(struct janas_llm_model *m, const struct layer *ly,
 {
     if (!m->ix_heads || !ly->ix_q)
         return;
+    if (janas_m_qsa_seq_commit(m, m->cur, pos0 + n) != 0)
+        return;
     uint32_t dm = m->d_model, d = m->ix_dim, r = m->ix_ratio;
     janas_m_bf16_product(m, data(m, ly->ix_k), xb, m->ix_kb, d, dm, n, 1.0f);
     uint16_t *raw = m->cur->ix_raw + (size_t)ly->slot * m->n_ctx * d;
@@ -870,6 +920,8 @@ static void qsa_piece(struct janas_llm_model *m, const struct layer *ly,
                       struct janas_seq *sq, uint32_t r0, uint32_t n,
                       uint32_t pos0)
 {
+    if (janas_m_qsa_seq_commit(m, sq, pos0 + n) != 0)
+        return;
     uint32_t d = m->ix_dim, r = m->ix_ratio, nh = m->ix_heads;
     size_t nbk = (m->n_ctx + r - 1) / r;
     uint16_t *raw = sq->ix_raw + (size_t)ly->slot * m->n_ctx * d;

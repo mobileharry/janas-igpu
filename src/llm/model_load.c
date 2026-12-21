@@ -1801,17 +1801,18 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     /* the I/O threads wait for NVMe reads of ~100 us: sleeping costs them
        nothing and leaves the power budget to the compute cores */
     janas_pool_set_spin(m->io, 0);
-    m->attn = janas_attn_create(m->n_head, m->n_head_kv, m->head_dim, m->n_ctx,
-                                janas_pool_size(m->compute), o->attn_scores);
+    m->attn = janas_attn_create_ex(m->n_head, m->n_head_kv, m->head_dim,
+                                   m->n_ctx, janas_pool_size(m->compute),
+                                   o->attn_scores, m->long_ctx);
     if (m->attn)
         janas_attn_set_kv(m->attn, m->kt, m->vt);
     if (m->attn && m->a->swa) {
         /* Gemma 4: the q and k norms scale the scores; the sliding-window
            layers have an attention of their own */
         janas_attn_set_scale(m->attn, 1.0f);
-        m->attn_swa = janas_attn_create(
+        m->attn_swa = janas_attn_create_ex(
             m->n_head, m->n_kv_swa, m->head_swa, ring_cap ? ring_cap : m->n_ctx,
-            janas_pool_size(m->compute), o->attn_scores);
+            janas_pool_size(m->compute), o->attn_scores, m->long_ctx);
         if (m->attn_swa) {
             janas_attn_set_ring(m->attn_swa, ring_cap != 0);
             janas_attn_set_kv(m->attn_swa, m->kt, m->vt);

@@ -188,6 +188,9 @@ struct janas_seq {
     float *ng_hist;
     uint32_t ng_hi;
     uint16_t *ix_raw;
+    size_t ix_raw_bytes;
+    uint32_t ix_raw_hi; /* positions committed so far (lazy) */
+    int ix_raw_lazy;
     float *ix_pool;
 };
 
@@ -1179,6 +1182,8 @@ void janas_m_qsa_free(struct janas_llm_model *m);
 /* a sequence's raw and pooled keys (the model's own: janas_m_qsa_load),
    and their end: 0, or -1 out of memory */
 int janas_m_qsa_seq_alloc(struct janas_llm_model *m, struct janas_seq *s);
+int janas_m_qsa_seq_commit(struct janas_llm_model *m, struct janas_seq *s,
+                           uint32_t end);
 void janas_m_qsa_seq_free(struct janas_seq *s);
 void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
                  uint32_t pos0);

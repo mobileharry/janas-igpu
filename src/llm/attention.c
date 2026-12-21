@@ -16,6 +16,7 @@
 #include <immintrin.h>
 #endif
 
+#include "common/lazy.h"
 #include "common/sysinfo.h"
 #include "jmath.h"
 #include "kv_format.h"
@@ -38,6 +39,10 @@
 struct janas_attn {
     uint32_t n_head, n_kv, hd, n_ctx, chunks;
     float *part; /* partials: n_kv x chunks x MAX_BLOCK x group x (hd + 2) */
+    size_t part_bytes;
+    uint32_t part_ready; /* chunks committed so far (lazy) */
+    uint32_t part_chunks; /* A->chunks layout used by part_ready */
+    int part_lazy;
     float *scr;  /* per thread: the scores of the item's slots */
     int16_t *qi; /* q to 16 bits: MAX_BLOCK x n_head x hd */
     float *qs;   /* its scale, one per token and head */
@@ -1197,6 +1202,14 @@ struct janas_attn *janas_attn_create(uint32_t n_head, uint32_t n_head_kv,
                                      uint32_t head_dim, uint32_t n_ctx,
                                      int n_threads, int scores)
 {
+    return janas_attn_create_ex(n_head, n_head_kv, head_dim, n_ctx, n_threads,
+                                scores, 0);
+}
+
+struct janas_attn *janas_attn_create_ex(uint32_t n_head, uint32_t n_head_kv,
+                                        uint32_t head_dim, uint32_t n_ctx,
+                                        int n_threads, int scores, int lazy)
+{
     if (n_head_kv == 0 || n_head % n_head_kv || head_dim % 8 ||
         head_dim > 512 || n_threads < 1)
         return NULL;
@@ -1214,7 +1227,13 @@ struct janas_attn *janas_attn_create(uint32_t n_head, uint32_t n_head_kv,
     A->scale = 1.0f / sqrtf((float)head_dim);
     A->kt = A->vt = JANAS_KVT_I8;
     A->krow = A->vrow = head_dim;
-    A->part = malloc(janas_attn_part_bytes(n_head, n_head_kv, head_dim, n_ctx));
+    A->part_bytes = janas_attn_part_bytes(n_head, n_head_kv, head_dim, n_ctx);
+    if (lazy && A->part_bytes) {
+        A->part = janas_lazy_reserve(A->part_bytes);
+        A->part_lazy = A->part != NULL;
+    }
+    if (!A->part)
+        A->part = malloc(A->part_bytes);
     A->scr = malloc((size_t)n_threads * (JANAS_ATTN_MAX_BLOCK * group + 2) *
                     ATT_CHUNK * sizeof(float));
     A->done = malloc(n_head * sizeof(*A->done));
@@ -1295,7 +1314,10 @@ void janas_attn_destroy(struct janas_attn *A)
 {
     if (!A)
         return;
-    free(A->part);
+    if (A->part_lazy)
+        janas_lazy_release(A->part, A->part_bytes);
+    else
+        free(A->part);
     free(A->scr);
     free(A->qi);
     free(A->qs);
@@ -1498,6 +1520,37 @@ void janas_attn_run(struct janas_attn *A, struct janas_pool *pool,
     run_way(A, pool, q, k, ks, v, vs, n, pos0, out);
 }
 
+/* Commit the partials' chunks this call writes (prefix of each KV head). */
+static void part_prepare(struct janas_attn *A, uint32_t chunks)
+{
+    if (!A->part_lazy || !A->part_bytes)
+        return;
+    if (chunks > A->chunks)
+        chunks = A->chunks;
+    if (A->part_chunks && A->part_chunks != A->chunks)
+        A->part_ready = 0;
+    A->part_chunks = A->chunks;
+    if (chunks <= A->part_ready)
+        return;
+    size_t group = A->n_head / A->n_kv;
+    size_t per = (size_t)JANAS_ATTN_MAX_BLOCK * group * (A->hd + 2) *
+                 sizeof(float);
+    for (uint32_t kvh = 0; kvh < A->n_kv; kvh++) {
+        size_t base = (size_t)kvh * A->chunks * per;
+        size_t off = base + (size_t)A->part_ready * per;
+        size_t len = (size_t)(chunks - A->part_ready) * per;
+        if (off >= A->part_bytes)
+            continue;
+        if (off + len > A->part_bytes)
+            len = A->part_bytes - off;
+        if (janas_lazy_commit(A->part, off, len) != 0) {
+            fprintf(stderr, "janas_attn_run: cannot commit the partials\n");
+            abort();
+        }
+    }
+    A->part_ready = chunks;
+}
+
 static void run_way(struct janas_attn *A, struct janas_pool *pool,
                     const float *q, const int8_t *k, const float *ks,
                     const int8_t *v, const float *vs, uint32_t n, uint32_t pos0,
@@ -1515,6 +1568,7 @@ static void run_way(struct janas_attn *A, struct janas_pool *pool,
     uint32_t c0 = A->window && pos0 + 1 > A->window
                       ? (pos0 + 1 - A->window) / ATT_CHUNK
                       : 0;
+    part_prepare(A, A->ring ? A->chunks : n_chunks);
     if (A->ring && n_chunks - c0 > A->chunks) {
         /* the ring is too small for this call: a caller's error */
         fprintf(stderr, "janas_attn_run: %u chunks for a ring of %u\n",

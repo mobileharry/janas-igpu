@@ -104,6 +104,8 @@ static int copy_hc(struct janas_llm_model *m, struct janas_llm_state *st,
             sq->ng_hi = n;
     }
     if (st->ix) {
+        if (janas_m_qsa_seq_commit(m, sq, n) != 0)
+            return -1;
         size_t row = (size_t)n * m->ix_dim;
         for (uint32_t sl = 0; sl < m->n_attn; sl++) {
             uint16_t *c = sq->ix_raw + (size_t)sl * m->n_ctx * m->ix_dim;

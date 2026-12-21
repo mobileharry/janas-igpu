@@ -816,6 +816,10 @@ static void ix_ring_copy_raw(struct janas_llm_model *m, uint32_t pos0,
 {
     if (!m->gtok_ix_ring || !n)
         return;
+    if (janas_m_qsa_seq_commit(m, &m->seq0, pos0 + n) != 0) {
+        fprintf(stderr, "ix_ring_copy_raw: cannot commit the raw keys\n");
+        abort();
+    }
     uint32_t d = m->ix_dim, rows = m->gtok_ix_ring_rows, mask = rows - 1;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
@@ -1676,6 +1680,10 @@ static void ix_ring_preload_raw(struct janas_llm_model *m, uint32_t pos0)
     uint32_t r = m->ix_ratio, start = pos0 / r * r;
     if (start == pos0)
         return;
+    if (janas_m_qsa_seq_commit(m, &m->seq0, pos0) != 0) {
+        fprintf(stderr, "ix_ring_preload_raw: cannot commit the raw keys\n");
+        abort();
+    }
     uint32_t d = m->ix_dim, rows = m->gtok_ix_ring_rows, mask = rows - 1;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         const struct layer *ly = &m->layers[l];
@@ -1732,7 +1740,13 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
             r0[nbk] = c0 + j, pos[nbk] = pos0 + c0 + j, len[nbk++] = k;
         }
     }
-    if (nbk < 2)
+    /* A prompt's tail shorter than one chunk after a full earlier group is
+       one block of up to gpu_blk tokens: run it whole on the GPU instead
+       of leaving it to the CPU's 64-token blocks (a 2048 group often
+       leaves 1..511 tokens). Short prompts whose earlier blocks ran on the
+       CPU keep that path so their outputs stay as they were. The group
+       pass handles nbk == 1; any refusal falls back. */
+    if (nbk < 1 || (nbk == 1 && pos0 < janas_llm_model_group_max(m)))
         return 2;
     /* the state the CPU changed last: to the GPU's copy first */
     if (m->gtok_dev && m->gtok_where == JANAS_GT_HOST) {

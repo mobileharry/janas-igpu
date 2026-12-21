@@ -6,9 +6,28 @@
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Fork repositories: <https://github.com/mobileharry/janas-igpu> and <https://gitee.com/iamharry/janas-igpu>
-- Current milestone: tag `r27-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: tag `r26-c3-13g` at `82c940f`)
+- Current milestone: tag `r29-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: `r27-c3-13g-128k` at `161e5d3`, `r26-c3-13g` at `82c940f`)
 - Benchmark summary: [BENCHMARKS.md](BENCHMARKS.md)
 - Status: experimental. This fork does not replace the upstream defaults or production configuration; model files and compiled binaries are not included.
+
+## R29 milestone
+
+Release default profile: 128K context (`--ctx 131072`), 13 GiB logical expert cache (12 GiB Vulkan prefix plus host slots for CPU decode and GPU swap), Qwen4 MTP q8, chunk prefill `JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=32`, port 8092, prompt-on auto. R29 adds R28 on-demand host-buffer commit and the R29 single-block GPU tail prefill; the 32K profile remains available with `--ctx 32768`.
+
+Measured on the test machine (2026-12-21, R29 report):
+
+| Item | R29 128K | R29 32K |
+|---|---:|---:|
+| Prefill 8K / 10K / 30K (tok/s, 3-round median) | 210.0 / 204.8 / 212.4 | 218.2 / 214.9 / 213.4 |
+| Decode 512-token plan / code / prose / edit | 27.15 / 34.61 / 23.55 / 31.57 | 25.93 / 34.20 / 23.26 / 32.81 |
+| 2412-token Web first prompt | 22.33 s (-16.8% vs R28) | — |
+| 110K needle | 192.6 tok/s, PASS (`BLUE-42-KIRIN`) | — |
+| Startup Commit / peak Commit (GB) | 19.04 / 20.85 | 18.08 / 19.26 |
+| Quality S1 / S5 / E2E | 3/3 PASS | 3/3 PASS |
+| Fixed four prompts | 4/4 identical | 4/4 identical |
+| PPL CPU / GPU token | 4.1388 / 4.1314 | — |
+
+The 128K profile needs about 4 GB free physical memory on a 32 GB shared-memory machine. Windows release: `start-qwen4-c3.bat` (pure batch, default 128K); the test-machine path was `D:\Work\llm\start-qwen4-chunk-prefill-128k.bat` pointing at the release directory.
 
 ## R26 milestone
 
@@ -71,6 +90,8 @@ The fork branch contains the following changes on top of upstream, ending at the
 - R26 memory containment for the 13 GiB expert cache: independent GPU chunk sizing, 64-token CPU block scratch, exclusion of token embedding/output weights from GPU import, virtual-only PLE hole, direct expert-table mapping and reduced HC barriers/parallel fix.
 - R27 explicit 128K profile: shared-host expert cache prefix (12 GiB imported, 607 host slots with GPU swap), indexer raw-key ring, shared `o_ixsc` scratch, 128K payload gating, no token-buffer silent step-down; experimental env switches removed and long-context/prefix policy centralized for style alignment with upstream.
 - Fork `--think-force` server additions were removed during R27 style cleanup; `--think` remains upstream behavior.
+- R28: on-demand commit of 128K host buffers (`seq0.ix_raw`, attention partials), startup Commit 19.86 -> 19.04 GB.
+- R29: single-block GPU tail prefill after a full 2048-token GPU group (`pos0 >= group_max`), 2412-token Web prompt 26.84 -> 22.33 s; short prompts keep the CPU path.
 
 ## Build and run
 

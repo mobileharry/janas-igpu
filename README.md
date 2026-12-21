@@ -1,6 +1,26 @@
 # Janas
 
-> **Fork notice — `janas-igpu`.** This is an unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream commit `e4dd00d` (Release 2026-12-16, corrected). It is maintained by [Harry Chen](https://gitee.com/iamharry) and focuses on Qwen4-35B-A3B (`qwen4exp`) GPU chunk prefill and expert-cache memory experiments on Intel Core Ultra 7 155H / Arc iGPU. The current milestone is tag `r27-c3-13g-128k` (code commit `f279403`, documentation commit `161e5d3`) on branch `feat/qwen4exp-chunk-prefill`, adding an explicit 128K profile alongside the 32K default. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) and [Gitee](https://gitee.com/iamharry/janas-igpu). See [FORK.md](FORK.md) for scope, changes, tested settings, results and limitations, and [BENCHMARKS.md](BENCHMARKS.md) for the R27 measurements. The upstream README below is kept unchanged apart from this notice; licence and attribution remain GPL-3.0-or-later.
+> **Fork notice — `janas-igpu`.** Unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16, corrected). Maintainer: [Harry Chen](https://gitee.com/iamharry). Current release: `janas-igpu-v20261221-r29`, tag `r29-c3-13g-128k`. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) / [Gitee](https://gitee.com/iamharry/janas-igpu). Licence: GPL-3.0-or-later. See [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md); upstream README below.
+
+### R29 vs upstream Janas-LLM
+
+Same machine: Intel Core Ultra 7 155H (6P+8E+2LP, 22 threads), Intel Arc iGPU, 32 GB shared memory, Windows 11; model Qwen4-35B-A3B `gq4km` + MTP q8.
+
+| Metric | Upstream Janas v2026.12.16 C1 (32K) | R29 (32K) | R29 (128K) | R29 128K vs upstream |
+|---|---:|---:|---:|---:|
+| Context window (tokens) | 32,768 | 32,768 | **131,072** | **+300%** |
+| Prefill 8K (tok/s) | 99.1 | 218.2 | 210.0 | **+111.9%** |
+| Prefill 10K (tok/s) | 97.3 | 214.9 | 204.8 | **+110.5%** |
+| Prefill 30K (tok/s) | 82.5 | 213.4 | 212.4 | **+157.5%** |
+| 110K needle (tok/s) | — | — | **192.6 PASS** | — |
+| Decode 512 plan (tok/s) | 25.91 | 25.93 | 27.15 | +4.8% |
+| Decode 512 code (tok/s) | 31.83 | 34.20 | 34.61 | +8.7% |
+| Decode 512 prose (tok/s) | 23.96 | 23.26 | 23.55 | -1.7% |
+| Decode 512 edit (tok/s) | 34.28 | 32.81 | 31.57 | -7.9% |
+| Commit peak (GB) | 29.34 | 19.26 | 20.85 | **-28.9%** |
+| Quality S1/S5/E2E / fixed 4 prompts | 3/3 / — | 3/3 / 4/4 | 3/3 / 4/4 | — |
+
+> Local measurements on one machine: upstream C1 from R22 (2026-12-19), R29 from the R29 report (2026-12-21), 13 GiB expert cache, no `--fast` or precision reduction. Edit output lengths differ (upstream 146 tokens, R29 175 tokens). Raw conditions and other tests: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md).
 
 [![Platform: Linux and Windows on x86-64 and ARM64 | macOS on Apple Silicon](https://img.shields.io/badge/platform-Linux%20%26%20Windows%20x86--64%2FARM64%20%7C%20macOS%20Apple%20Silicon-lightgrey.svg)]() [![LinkedIn](https://img.shields.io/badge/LinkedIn-Maurizio%20Cammalleri-0077B5?logo=linkedin)](https://www.linkedin.com/in/maurizio-cammalleri-80a89a11/) [![Substack](https://img.shields.io/badge/Substack-Maurizio%20Cammalleri-FF6719?logo=substack)](https://cammalleri.substack.com/)
 

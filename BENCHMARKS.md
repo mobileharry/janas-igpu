@@ -1,8 +1,32 @@
-# janas-igpu R27 benchmark summary
+# janas-igpu R29 benchmark summary
 
-This document records the benchmark and regression results measured for the R27 milestone. It is a local report for this fork, not an official Janas hardware-report table. The official `janas-bench` tool remains the format to use when reporting a machine to upstream Janas.
+This document records the benchmark and regression results measured for the R29 milestone (R27 results are kept below). It is a local report for this fork, not an official Janas hardware-report table. The official `janas-bench` tool remains the format to use when reporting a machine to upstream Janas.
 
-## Build and environment
+## R29 build and environment
+
+- Source commit: `666e9d0` (R28+R29: lazy host commit and tail single-block GPU prefill), tag `r29-c3-13g-128k`
+- Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
+- `janas-server.exe` SHA-256: `29F4D788A146DE131EBC3CE57FC3280E8CAB96371032D406918851D37B4453B2`
+- `janas-perf.exe` SHA-256: `E75B1189C00762D4DE2CE4F5C6C8C5BF171E0FB3085AA2BD155DACE5E0ABDB48`
+- Machine: Intel Core Ultra 7 155H (6 P-cores / 8 E-cores / 2 LP-E cores, 16 cores / 22 threads), Intel Arc integrated GPU, 32 GB shared memory, Windows 11.
+- Model: `qwen4-35b-a3b-gq4km.jns` + `qwen4-35b-a3b-gq4km-mtp-q8.jns`.
+- Protocol: server `usage.janas.input_seconds` for prefill, 512-token decode tests (`plan` / `code` / `prose` / `edit`), 3-round medians, `--cache 13`, no `--fast` and no precision reduction.
+
+## R29 results
+
+| Item | R29 128K | R29 32K | Upstream C1 32K (R22) |
+|---|---:|---:|---:|
+| Prefill 8K / 10K / 30K (tok/s) | 210.0 / 204.8 / 212.4 | 218.2 / 214.9 / 213.4 | 99.1 / 97.3 / 82.5 |
+| Decode plan / code / prose / edit (tok/s) | 27.15 / 34.61 / 23.55 / 31.57 | 25.93 / 34.20 / 23.26 / 32.81 | 25.91 / 31.83 / 23.96 / 34.28 |
+| 2412-token Web first prompt | 22.33 s (-16.8% vs R28) | — | — |
+| 110K needle | 192.6 tok/s, PASS | — | — |
+| Quality S1 / S5 / E2E | 3/3 PASS | 3/3 PASS | 3/3 PASS |
+| Fixed four prompts | 4/4 identical | 4/4 identical | — |
+| Startup Commit / peak Commit (GB) | 19.04 / 20.85 | 18.08 / 19.26 | 29.14 avg / 29.34 peak |
+| PPL CPU / GPU token | 4.1388 / 4.1314 | — | — |
+| 110K decode depth (tok/s) | 14.45 (avg of 2 cached rounds) | — | — |
+
+## R27 build and environment
 
 - Source tag: `r27-c3-13g-128k` (code commit `f279403`, documentation commit `161e5d3`)
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)

@@ -6,7 +6,7 @@
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Fork repository: <https://gitee.com/iamharry/janas-igpu>
-- Current milestone: tag `r26-c3-13g` at `82c940f` on branch `feat/qwen4exp-chunk-prefill`
+- Current milestone: tag `r27-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: tag `r26-c3-13g` at `82c940f`)
 - Status: experimental. This fork does not replace the upstream defaults or production configuration; model files and compiled binaries are not included.
 
 ## R26 milestone
@@ -35,18 +35,41 @@ Measured on the test machine (2026-12-20, R26 report):
 
 The 8K readout was about 1.8% below the relaxed 218 tok/s gate on that day due to machine/thermal variation; see the experiment notes below. These numbers are local measurements, not guarantees for other hardware, drivers or model files.
 
+## R27 milestone
+
+The R27 configuration keeps the 32K default unchanged and adds an explicit 128K profile (`--ctx 131072`) with the same 13 GiB logical expert cache: the first 12 GiB is imported into Vulkan and the remaining 607 slots stay host-only for CPU decode and swap into the GPU-visible prefix when the whole-token GPU path needs them. MTP expert arena remains imported by default, token buffer is 499 MiB with nb 512, and no precision-reduction mode is enabled.
+
+- Default 32K: `start-qwen4-chunk-prefill.ps1`, `--ctx 32768 --cache 13`, runtime env `JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=32`
+- Explicit 128K: `start-qwen4-chunk-prefill-128k.ps1` (or `start-qwen4-chunk-prefill-128k.bat`), `--ctx 131072 --cache 13`, same runtime env
+- MTP block: Qwen4 MTP q8 (`qwen4-35b-a3b-gq4km-mtp-q8.jns`)
+- Experimental switches removed and long-context/prefix policy centralized for style alignment with upstream; see the milestone release notes for details.
+
+Measured on the test machine (2026-12-21, cleaned R27 build):
+
+| Item | 32K default | 128K explicit |
+|---|---:|---:|
+| Prefill 8K / 10K / 30K (3-round median, server `input_seconds`) | 211.4 / 214.3 / 214.6 tok/s | 209.3 / 212.7 / 213.7 tok/s |
+| Decode 512-token plan / code / prose / edit | 27.70 / 35.86 / 22.79 / 28.77 tok/s | 26.92 / 34.55 / 23.30 / 32.84 tok/s |
+| Private commit peak / Available low | 19.13 GB / 4.02 GB | 20.84 GB / 2.74 GB |
+| Quality gate S1 / S5 / E2E | 3/3 pass | 3/3 pass |
+| Fixed four prompts | 4/4 identical to CPU reference | 4/4 identical to CPU reference |
+| PPL | — | 4.1863 CPU / 4.1493 GPU token vs baseline 4.1499 |
+| 110K needle | — | 107,318 tokens, 192.6 tok/s, PASS |
+| First 120K prompt | — | 117,037 tokens, 621.52 s, 188.3 tok/s |
+
+The 128K profile needs about 4 GB free physical memory headroom on a 32 GB shared-memory machine; background programs can push Available below the 2 GB fuse. These numbers are local measurements, not guarantees for other hardware, drivers or model files.
+
 ## Changes relative to upstream `e4dd00d`
 
-The fork branch contains the following changes on top of upstream, ending at `82c940f`:
+The fork branch contains the following changes on top of upstream, ending at the R27 milestone commit:
 
 - GPU whole-token support for qwen4exp stream-mix weights in mixed BF16 and Q8_0 formats.
 - Env-gated f32 precise stream-mix activations and two-pass Q8_K activation quantization for precise HC mixes and routed/shared experts.
 - Layer-major GPU chunk prefill for qwen4exp prompts, with chunk/group controls (`JANAS_CHUNK_PREFILL`, `JANAS_CHUNK_SIZE`, `JANAS_PREFILL_GROUP`).
 - GPU MTP prompt path and MTP expert arena import.
 - R26 memory containment for the 13 GiB expert cache: independent GPU chunk sizing, 64-token CPU block scratch, exclusion of token embedding/output weights from GPU import, virtual-only PLE hole, direct expert-table mapping and reduced HC barriers/parallel fix.
-- Server `--think-force` template keyword override commits that preceded R26 on this branch.
-
-A work-in-progress 128K explicit profile is being developed after the R26 tag and is not part of `r26-c3-13g`.
+- R27 explicit 128K profile: shared-host expert cache prefix (12 GiB imported, 607 host slots with GPU swap), indexer raw-key ring, shared `o_ixsc` scratch, 128K payload gating, no token-buffer silent step-down; experimental env switches removed and long-context/prefix policy centralized for style alignment with upstream.
+- Fork `--think-force` server additions were removed during R27 style cleanup; `--think` remains upstream behavior.
 
 ## Build and run
 

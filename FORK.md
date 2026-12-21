@@ -5,8 +5,9 @@
 `janas-igpu` is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. It is maintained by [Harry Chen](https://gitee.com/iamharry) and targets Intel integrated GPUs, principally the Intel Core Ultra 7 155H with Arc Graphics (Meteor Lake, 32 GB shared memory) running Qwen4-35B-A3B (`qwen4exp`).
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
-- Fork repository: <https://gitee.com/iamharry/janas-igpu>
+- Fork repositories: <https://github.com/mobileharry/janas-igpu> and <https://gitee.com/iamharry/janas-igpu>
 - Current milestone: tag `r27-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: tag `r26-c3-13g` at `82c940f`)
+- Benchmark summary: [BENCHMARKS.md](BENCHMARKS.md)
 - Status: experimental. This fork does not replace the upstream defaults or production configuration; model files and compiled binaries are not included.
 
 ## R26 milestone

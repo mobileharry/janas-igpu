@@ -175,12 +175,12 @@ struct push_ngc {
 /* qwen4exp's indexer (ix_*.comp, gpu_token_qsa.c) */
 struct push_ixp {
     uint32_t q[2], k[2], qn[2], rope[2], raw[2], pos[2];
-    uint32_t nh, d, n_rot, qs;
+    uint32_t nh, d, n_rot, qs, raw_mask;
     float eps;
 };
 struct push_ixl {
     uint32_t raw[2], kn[2], rope[2], pool[2], pos[2];
-    uint32_t d, r, n, n_rot, rb;
+    uint32_t d, r, n, n_rot, rb, raw_mask;
     float eps;
 };
 struct push_ixs {
@@ -214,10 +214,6 @@ _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
 /* JANAS_GPU_Q16=1 and a head of hd numbers: q at sixteen bits
    (gpu_token_rec.c) */
 int janas_gt_q16_on(uint32_t hd);
-/* JANAS_CHUNK_PREFILL=1 (or JANAS_PRECISE_ATTN=1): the attention's scores
-   as float products on q left in float (attn_decode.comp's KIND bit 13;
-   gpu_token_rec.c) */
-int janas_gt_fq8_on(void);
 /* attn_decode.comp's constant 2: its G query heads, 256 with q at
    sixteen bits, 512 with the cache's numbers at sixteen bits (1024 more
    for half floats, 2048 for bfloat16), 4096 with values of four bits
@@ -226,12 +222,11 @@ int janas_gt_fq8_on(void);
 static inline uint32_t janas_gt_att_kind(uint32_t g, uint32_t hd, int kt,
                                          int vt)
 {
-    int wide = janas_kv_wide(kt), fq8 = !wide && janas_gt_fq8_on();
-    return g | (!wide && !fq8 && janas_gt_q16_on(hd) ? 256u : 0u) |
+    int wide = janas_kv_wide(kt);
+    return g | (!wide && janas_gt_q16_on(hd) ? 256u : 0u) |
            (wide ? 512u : 0u) | (kt == JANAS_KVT_F16 ? 1024u : 0u) |
            (kt == JANAS_KVT_BF16 ? 2048u : 0u) |
-           (vt == JANAS_KVT_Q4R ? 4096u : 0u) |
-           (fq8 ? 8192u : 0u);
+           (vt == JANAS_KVT_Q4R ? 4096u : 0u);
 }
 static inline uint32_t janas_gt_att_g(uint32_t gt, uint32_t hd)
 {
@@ -355,8 +350,8 @@ struct janas_gpu_tok {
     int gelu;          /* the feed-forward's activation: md's */
     /* qwen3.5's recurrent layers (sm_gb: the betas and decays of a short
        block, sm_gx: those of a long one's raw dot products) */
-    VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx, sm_gk;
-    VkPipeline p_gc, p_gs, p_gl, p_gr, p_gg, p_gb, p_gx, p_gk;
+    VkShaderModule sm_gc, sm_gs, sm_gl, sm_gr, sm_gg, sm_gb, sm_gx;
+    VkPipeline p_gc, p_gs, p_gl, p_gr, p_gg, p_gb, p_gx;
     size_t *par;      /* per layer: its parameters' offsets in buf (PAR_*) */
     struct stage buf; /* every intermediate, one allocation */
     /* on a card with memory of its own buf is in that memory (its map this

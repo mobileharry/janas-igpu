@@ -49,8 +49,6 @@ struct srv_config {
                                   in place of the model's, or NULL */
     int thinking;         /* reasoning when a request does not say: 1, 0, or -1
                              for the model's own default */
-    int force_thinking;   /* when set (1/0), overrides the request's own
-                             reasoning_effort / enable_thinking; -1 leaves it */
     int reasoning_budget; /* the longest reasoning when a request does not
                              say, in tokens: -1 no limit (default), 0 none */
     const char *embed_path; /* the embedding model, or NULL */
@@ -105,10 +103,6 @@ enum job_kind { JOB_CHAT, JOB_TEXT, JOB_COUNT, JOB_EMBED };
    --reasoning-budget), into p. */
 void srv_reasoning_default(const struct srv_config *cfg,
                            struct janas_llm_chat_params *p);
-struct srv_job;
-/* --think-force: force the request's reasoning on or off, rewriting its
-   template vars when off so reasoning_effort cannot turn it back on. */
-void srv_reasoning_force(struct srv_job *j, int on);
 
 /* A message of a chat request, with the tool calls of an assistant's. */
 /* A picture of a message (images.c): its reference as the request gave it

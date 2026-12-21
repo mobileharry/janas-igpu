@@ -86,7 +86,7 @@ static void *warmer_main(void *arg)
                2026) */
             got_layer[loaded] = key / c->j->h.n_expert;
             got[loaded] =
-                janas_ec_load(c, got_layer[loaded], key % c->j->h.n_expert);
+                janas_ec_load(c, got_layer[loaded], key % c->j->h.n_expert, 0);
             if (got[loaded] != NONE)
                 c->stamp[got[loaded]] = 0;
             loaded++;
@@ -246,7 +246,7 @@ int janas_expert_cache_warm(struct janas_expert_cache *c,
         uint32_t e = order[i] % c->j->h.n_expert;
         c->request++; /* every insertion is its own request */
         if (c->where[order[i]] == NONE)
-            janas_ec_load(c, layer, e);
+            janas_ec_load(c, layer, e, 0);
         if (c->n_jobs == c->n_slots || c->n_jobs >= 64)
             rc = janas_ec_run_jobs(c);
     }

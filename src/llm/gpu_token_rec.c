@@ -295,21 +295,9 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pg.lb, LB);
     janas_g_push_addr(pg.ld, LD);
     janas_g_push_addr(pg.bd, BD);
-    static int gdn_chunk_on = -1;
-    if (gdn_chunk_on < 0) {
-        const char *e = getenv("JANAS_GDN_CHUNK");
-        /* the chunked recurrence is slower than gdn_rec on this driver:
-           asked for only */
-        gdn_chunk_on = e && atoi(e) > 0;
-    }
-    uint32_t replay = ((const uint32_t *)(t->buf.map + t->o_pos))[3];
-    int chunk = gdn_chunk_on && t->p_gk && n >= 16 && replay == 0;
-    janas_gt_bind(g, bound, chunk ? t->p_gk : t->p_gr);
+    janas_gt_bind(g, bound, t->p_gr);
     janas_gt_push(g, &pg, sizeof(pg));
-    if (chunk)
-        g->vkCmdDispatch(g->cb, md->nv * 2, 1, 1);
-    else
-        g->vkCmdDispatch(g->cb, md->nv * (md->ds / 16), 1, 1);
+    g->vkCmdDispatch(g->cb, md->nv * (md->ds / 16), 1, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_SSM_REC);
     struct push_ggate pq = {
@@ -342,20 +330,6 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_WO);
     return 0;
-}
-
-/* JANAS_PRECISE_ATTN=1 (or JANAS_CHUNK_PREFILL=1): q left in float with
-   the eight-bit KV cache, the attention's scores float products, as
-   inferzero precise turns attn_int8 off */
-int janas_gt_fq8_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("JANAS_PRECISE_ATTN");
-        /* asked for only: the single pass's perplexity is within the gate */
-        on = e && atoi(e) > 0;
-    }
-    return on;
 }
 
 /* JANAS_GPU_Q16=1: the attention's q at sixteen bits, two eight-bit halves
@@ -435,7 +409,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_QKV);
-    int fq8 = !wide && janas_gt_fq8_on(), q16 = !wide && !fq8 && janas_gt_q16_on(hd);
+    int q16 = !wide && janas_gt_q16_on(hd);
     struct push_qk pq = {.n_head = md->n_head,
                          .n_kv = nkv,
                          .hd = hd,
@@ -448,7 +422,6 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                                   (wide ? 8u : 0u) | (ly->ring ? 16u : 0u) |
                                   (v_is_k ? 32u : 0u) | (md->vnorm ? 64u : 0u) |
                                   wk << 7 | (v4 ? 512u : 0u) |
-                                  (fq8 ? 1024u : 0u) |
                                   (t->stop_after_attn ? 2048u : 0u)};
     janas_g_push_addr(pq.pos, POS);
     janas_g_push_addr(pq.qkv, QKV);
@@ -504,7 +477,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* a long block in tiles of att_t tokens (attn_tile.comp), where this
        layer is of the kind it was made for */
     if (t->p_att && n >= ATT_TILE_MIN && !k2 && ga == t->at_g[0] && ga == gt &&
-        hd == t->at_hd[0] && !q16 && !wide && !v4 && !fq8 && !md->ix_heads) {
+        hd == t->at_hd[0] && !q16 && !wide && !v4 && !md->ix_heads) {
         pa.nt = n;
         janas_gt_bind(g, bound, t->p_att);
         janas_gt_push(g, &pa, sizeof(pa));

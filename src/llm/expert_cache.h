@@ -144,6 +144,17 @@ const uint8_t *janas_expert_cache_arena(const struct janas_expert_cache *c,
                                         uint64_t *bytes);
 uint64_t janas_expert_cache_loads(const struct janas_expert_cache *c);
 /*
+ * 128K shared host: import only the first max_bytes of the arena into the
+ * GPU's address space. Sets the cache's GPU slot limit to the whole slots
+ * that fit (plus one guard page for the shaders' reads past the last
+ * matrix); the CPU path still uses every slot and the GPU path exchanges
+ * experts between the GPU-visible slots and the host-only tail. Returns the
+ * bytes to import, or 0 when the whole arena is imported (not trimmed, or
+ * the cache has size classes or an MTP block apart).
+ */
+uint64_t janas_expert_cache_gpu_prefix(struct janas_expert_cache *c,
+                                       uint64_t max_bytes);
+/*
  * The arena moved to arena (the bytes _arena gives, guard included, owned by
  * the caller, not freed here), its contents copied, the file read without
  * O_DIRECT from then on: for memory a GPU's driver allocated, which it reads
@@ -263,6 +274,15 @@ int janas_expert_cache_claim(struct janas_expert_cache *c, const uint8_t *slot);
  */
 int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
                                 const uint32_t *ids, size_t n, size_t max);
+/* The bytes of the expert arena imported for a shared-host long context:
+   12 GiB of the 13 GiB cache, leaving host-only slots for CPU decode. */
+uint64_t janas_expert_cache_gpu_prefix_budget(void);
+/* The same from the whole-token GPU path: the slots it fills stay below the
+   GPU slot limit (128K shared-host prefix), else every read ahead landed in
+   a host-only slot and was swapped on the request. */
+int janas_expert_cache_prefetch_gpu(struct janas_expert_cache *c,
+                                    uint32_t layer, const uint32_t *ids,
+                                    size_t n, size_t max);
 /* Whether this cache can read ahead at all (the kernel has io_uring). */
 int janas_expert_cache_can_prefetch(const struct janas_expert_cache *c);
 

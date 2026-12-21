@@ -320,8 +320,6 @@ void janas_m_hc_seq_free(struct janas_seq *s)
     s->ng_hist = NULL;
 }
 
-static int precise_mix_f32(void);
-
 int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
 {
     size_t B = m->blk, hd = (size_t)m->hc_n * m->d_model;
@@ -334,14 +332,6 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     m->hc_gate = janas_m_out_alloc(m, B * hd * sizeof(float));
     m->hc_inj = janas_m_out_alloc(m, B * m->hc_n * sizeof(float));
     m->hc_q = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q));
-    if (precise_mix_f32()) {
-        m->hc_q2 = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q2));
-        m->hc_tmp = janas_m_out_alloc(m, (size_t)B * hd * sizeof(float));
-        if (!m->hc_q2 || !m->hc_tmp) {
-            snprintf(err, err_len, "out of memory");
-            return -1;
-        }
-    }
     if (!m->hc_res || !m->hc_xn || !m->hc_lo || !m->hc_gate || !m->hc_inj ||
         !m->hc_q) {
         snprintf(err, err_len, "out of memory");
@@ -382,8 +372,7 @@ void janas_m_hc_free(struct janas_llm_model *m)
 {
     janas_aligned_free(m->hc_res);
     free(m->hc_q);
-    free(m->hc_q2);
-    janas_aligned_free(m->hc_tmp);
+
     janas_aligned_free(m->hc_xn);
     janas_aligned_free(m->hc_lo);
     janas_aligned_free(m->hc_gate);
@@ -401,20 +390,6 @@ void janas_m_hc_free(struct janas_llm_model *m)
 
 /* --------------------------------------------------------- the products */
 
-/* JANAS_PRECISE_MIX_F32=1: BF16 mixer rows on f32 activations, as
-   inferzero's precise hc_mix does (hc_bf16() -> f32_mode=1 -> hc_gemm_f32);
-   default keeps the bf16-rounded input of the production path. */
-static int precise_mix_f32(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("JANAS_PRECISE_MIX_F32");
-        /* asked for only: the CPU path keeps the production single pass */
-        on = e && atoi(e) > 0;
-    }
-    return on;
-}
-
 /* y (n rows of t's rows) = scale t x (n rows of t's columns): bf16 on x at
    bf16 (xb), or a quantized matrix on x in Q8_K (q) */
 static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
@@ -423,8 +398,7 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
 {
     uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
     if (t->type == 30) {
-        janas_m_bf16_product(m, data(m, t), precise_mix_f32() ? x : xb, y,
-                             rows, cols, n, scale);
+        janas_m_bf16_product(m, data(m, t), xb, y, rows, cols, n, scale);
         return;
     }
     /* LookAtMyQuant's (lamq.h): on the floats themselves */
@@ -445,17 +419,9 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
     /* a width no multiple of 256 (the gates' rank, 320, in an MTP block's
        Q5_0): the last group padded with zeros, as model_ffn.c does */
     size_t nb = (cols + JANAS_QK - 1) / JANAS_QK;
-    int twopass = precise_mix_f32() && cols % JANAS_QK == 0 &&
-                  q == m->hc_q && m->hc_q2 && m->hc_tmp &&
-                  (size_t)rows * n <= (size_t)m->blk * m->hc_n * m->d_model;
-    int layout32 = t->type == JANAS_Q8_0;
     for (uint32_t j = 0; j < n; j++) {
         if (cols % JANAS_QK == 0) {
-            if (twopass)
-                janas_q8k_quantize2(x + (size_t)j * cols, q + j * nb,
-                                    m->hc_q2 + j * nb, cols, layout32);
-            else
-                janas_q8k_quantize(x + (size_t)j * cols, q + j * nb, cols);
+            janas_q8k_quantize(x + (size_t)j * cols, q + j * nb, cols);
             continue;
         }
         float pad[JANAS_QK];
@@ -477,14 +443,6 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
                                    .n_vec = n,
                                    .x_stride = nb};
     janas_m_products(m, janas_m_gpu(m, 0), &tk, 1);
-    if (twopass) {
-        struct janas_matvec_task tk2 = tk;
-        tk2.x = m->hc_q2;
-        tk2.y = m->hc_tmp;
-        janas_m_products(m, janas_m_gpu(m, 0), &tk2, 1);
-        for (size_t i = 0; i < (size_t)n * rows; i++)
-            y[i] += m->hc_tmp[i];
-    }
     if (scale != 1.0f)
         for (size_t i = 0; i < (size_t)n * rows; i++)
             y[i] *= scale;

@@ -20,7 +20,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP 
 
 layout(push_constant) uniform P {
     uvec2 q, k, qn, rope, raw, pos;
-    uint nh, d, n_rot, qs; /* qs: floats from a token's heads to the next's */
+    uint nh, d, n_rot, qs, raw_mask; /* qs: floats from a token's heads to the next's; raw_mask: rows in the raw ring minus one (all ones: the full array) */
     float eps;
 } p;
 
@@ -33,7 +33,7 @@ void main()
     uint d = p.d;
     if (h == p.nh) {
         /* the raw key, two halves a word */
-        uint row = RP(p.pos).v[0] + j;
+        uint row = (RP(p.pos).v[0] + j) & p.raw_mask;
         R K = R(p.k);
         if (t < d / 2u)
             U(p.raw).v[row * (d / 2u) + t] =

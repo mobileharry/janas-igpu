@@ -65,8 +65,6 @@ static int create(struct srv_req *r, int chat)
         srv_job_release(j);
         return ret;
     }
-    if (r->srv->cfg.force_thinking >= 0)
-        srv_reasoning_force(j, r->srv->cfg.force_thinking);
     /* janas_check: its replies whole before they are checked, and code
        only where the server runs it */
     const char *cno = !j->check_json    ? NULL

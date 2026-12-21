@@ -19,7 +19,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU 
 
 layout(push_constant) uniform P {
     uvec2 raw, kn, rope, pool, pos;
-    uint d, r, n, n_rot, rb;
+    uint d, r, n, n_rot, rb, raw_mask;
     float eps;
 } p;
 
@@ -36,7 +36,8 @@ void main()
     float x = 0.0;
     if (t < d) {
         for (uint k = 0; k < p.r; k++) {
-            uint wd = RAW.v[((b * p.r + k) * d + t) / 2u];
+            uint row = (b * p.r + k) & p.raw_mask;
+            uint wd = RAW.v[(row * d + t) / 2u];
             x += unpackHalf2x16(wd)[t % 2u];
         }
         x /= float(p.r);

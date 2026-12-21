@@ -1116,19 +1116,6 @@ static int gpu_rows(void *ctx, uint32_t r0, uint32_t c, const float **x)
     return 0;
 }
 
-/* JANAS_HC_LAYER_MAJOR=1: qwen4exp's prompt goes layer by layer over the
-   group's blocks on the CPU path (model.c's forward_group loop), for A/B;
-   otherwise the GPU's whole pass takes the group layer by layer too. */
-static int hc_layer_major_on(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("JANAS_HC_LAYER_MAJOR");
-        on = e && atoi(e) > 0;
-    }
-    return on;
-}
-
 /* The group on the GPU whole (janas_llm_model_forward_group): 0 done, the
    rings and the recurrent states' logs written and each block's MTP rows
    (cb) made; 1 the whole pass not for it (the CPU's loop); 2 the whole
@@ -1142,8 +1129,6 @@ static int gpu_group(struct janas_llm_model *m, const int32_t *tokens,
        keep their own gpu_blk in janas_m_gpu_group */
     uint32_t dm = m->d_model, L = m->blk;
     size_t hw = m->hc_n ? m->hc_n : 1;
-    if (m->hc_n && hc_layer_major_on())
-        return 1;
     float *H = NULL;
     if (m->mtp || m->asst || m->gpu_cpu_head) {
         if (!(H = malloc(sizeof(float) * n * hw * dm)))

@@ -173,21 +173,25 @@ static void touch(struct janas_expert_cache *c, int32_t s)
  * (see lhead). A key goes to its class alone: a class never takes another
  * class's slot.
  */
-static int32_t victim(struct janas_expert_cache *c, int k)
+static int32_t victim(struct janas_expert_cache *c, int k, int gpu)
 {
     const struct janas_ec_slots *cl = &c->cls[k];
-    if (cl->filled == (size_t)cl->n && cl->last_pass_asked > (uint64_t)cl->n) {
+    int lim = gpu && c->gpu_limit > 0 ? c->gpu_limit : 0;
+    if (!lim && cl->filled == (size_t)cl->n &&
+        cl->last_pass_asked > (uint64_t)cl->n) {
         uint32_t nl = c->n_layer;
         const int32_t *lt = c->ltail + (size_t)k * (nl + 1);
         for (uint32_t d = 0; d < nl; d++) {
             uint32_t l = (c->cur_layer + nl - d) % nl;
             for (int32_t s = lt[l]; s != NONE; s = c->lprev[s])
-                if (c->stamp[s] != c->request && !c->pf_flag[s])
+                if (c->stamp[s] != c->request && !c->pf_flag[s] &&
+                    (!lim || s < lim))
                     return s;
         }
     }
     for (int32_t s = cl->tail; s != NONE; s = c->prev[s])
-        if (c->stamp[s] != c->request && !c->pf_flag[s])
+        if (c->stamp[s] != c->request && !c->pf_flag[s] &&
+            (!lim || s < lim))
             return s;
     return NONE;
 }
@@ -413,10 +417,11 @@ int janas_ec_run_jobs(struct janas_expert_cache *c)
     return rc;
 }
 
-int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
+int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e,
+                      int gpu)
 {
     int64_t k = (int64_t)layer * c->j->h.n_expert + e;
-    int32_t s = victim(c, janas_ec_key_class(c, k));
+    int32_t s = victim(c, janas_ec_key_class(c, k), gpu);
     if (s == NONE)
         return NONE;
     take_slot(c, s, k);
@@ -450,6 +455,80 @@ int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e)
         .dst = slot_addr(c, s),
         .fd = c->fd};
     return s;
+}
+
+/* 128K shared host: swap the expert of slot s (host-only, s >= gpu_limit)
+   with the least recently used slot v below gpu_limit, so the whole-token
+   GPU path finds it at a GPU address. Both slots stay mapped to their
+   experts: only which one is GPU-visible changes. */
+static int32_t gpu_swap_hit(struct janas_expert_cache *c, int32_t s)
+{
+    if (!c->swap_buf || c->gpu_limit <= 0 || s < c->gpu_limit)
+        return s;
+    int k = slot_class(c, s);
+    int32_t v = victim(c, k, 1);
+    if (v == NONE || v == s || slot_class(c, v) != k)
+        return NONE;
+    uint64_t sz = c->cls[k].size;
+    uint8_t *ps = slot_addr(c, s), *pv = slot_addr(c, v);
+    /* exchange the two slots' bytes: both experts stay cached, only which
+       one is GPU-visible changes (a one-copy move drained the host tail and
+       was 2-3% slower on 30K prefill) */
+    memcpy(c->swap_buf, pv, (size_t)sz);
+    memcpy(pv, ps, (size_t)sz);
+    memcpy(ps, c->swap_buf, (size_t)sz);
+    int64_t ks = c->key[s], kv = c->key[v];
+    if (ks != NONE)
+        layer_unlink(c, s);
+    if (kv != NONE)
+        layer_unlink(c, v);
+    c->key[s] = kv;
+    c->key[v] = ks;
+    if (ks != NONE)
+        c->where[ks] = v;
+    if (kv != NONE)
+        c->where[kv] = s;
+    uint8_t mk = c->made[s];
+    c->made[s] = c->made[v];
+    c->made[v] = mk;
+    if (ks != NONE)
+        layer_push_front(c, v);
+    if (kv != NONE)
+        layer_push_back(c, s);
+    unlink_slot(c, v);
+    unlink_slot(c, s);
+    push_front(c, v);
+    push_back(c, s);
+    c->stamp[v] = c->request;
+    return v;
+}
+
+uint64_t janas_expert_cache_gpu_prefix_budget(void)
+{
+    return (uint64_t)12 << 30;
+}
+
+uint64_t janas_expert_cache_gpu_prefix(struct janas_expert_cache *c,
+                                       uint64_t max_bytes)
+{
+    if (!c || c->wide || c->n_cls != 1 || !c->slot_bytes || !c->n_slots)
+        return 0;
+    uint64_t full = (uint64_t)c->n_slots * c->slot_bytes;
+    if (max_bytes >= full || max_bytes <= JANAS_ARENA_GUARD)
+        return 0;
+    size_t lim = (size_t)((max_bytes - JANAS_ARENA_GUARD) / c->slot_bytes);
+    if (!lim || lim >= c->n_slots)
+        return 0;
+    pthread_mutex_lock(&c->api_lock);
+    if (!c->swap_buf)
+        c->swap_buf = malloc((size_t)c->slot_bytes);
+    if (!c->swap_buf) {
+        pthread_mutex_unlock(&c->api_lock);
+        return 0;
+    }
+    c->gpu_limit = (int32_t)lim;
+    pthread_mutex_unlock(&c->api_lock);
+    return (uint64_t)lim * c->slot_bytes + JANAS_ARENA_GUARD;
 }
 
 static void clamp_layers(const struct janas_jns *j, uint32_t *n_layer,
@@ -775,6 +854,7 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
     free(c->req_new);
     free(c->key_cls);
     free(c->slot_cls);
+    free(c->swap_buf);
     free(c);
 }
 
@@ -1016,11 +1096,11 @@ static void pf_settle(struct janas_expert_cache *c, int p)
     c->pf_n[p] = 0;
 }
 
-int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
-                                const uint32_t *ids, size_t n, size_t max)
+static int prefetch_req(struct janas_expert_cache *c, uint32_t layer,
+                        const uint32_t *ids, size_t n, size_t max, int gpu)
 {
     if (c->wide && layer >= c->n_layer)
-        return janas_expert_cache_prefetch(c->wide, layer, ids, n, max);
+        return prefetch_req(c->wide, layer, ids, n, max, gpu);
     int p = (int)(layer & 1);
     if (!c->pf_ring[p] || layer >= c->n_layer || c->outstanding ||
         c->asked_wide)
@@ -1050,7 +1130,7 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
                       : 0;
         if (c->j->gg && nrd == 0)
             continue;
-        int32_t s = victim(c, kc);
+        int32_t s = victim(c, kc, gpu);
         if (s == NONE)
             continue; /* its class has none to give; another may */
         take_slot(c, s, k);
@@ -1097,6 +1177,19 @@ int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
     return (int)count;
 }
 
+int janas_expert_cache_prefetch(struct janas_expert_cache *c, uint32_t layer,
+                                const uint32_t *ids, size_t n, size_t max)
+{
+    return prefetch_req(c, layer, ids, n, max, 0);
+}
+
+int janas_expert_cache_prefetch_gpu(struct janas_expert_cache *c,
+                                    uint32_t layer, const uint32_t *ids,
+                                    size_t n, size_t max)
+{
+    return prefetch_req(c, layer, ids, n, max, 1);
+}
+
 int janas_expert_cache_can_prefetch(const struct janas_expert_cache *c)
 {
     return c->pf_ring[0] != NULL;
@@ -1106,7 +1199,7 @@ int janas_expert_cache_can_prefetch(const struct janas_expert_cache *c)
    taken for this one's (victim) */
 static int begin_req(struct janas_expert_cache *c, uint32_t layer,
                      const uint32_t *ids, size_t n, const uint8_t **slots,
-                     uint8_t *ready, int same)
+                     uint8_t *ready, int same, int gpu)
 {
     if (layer >= c->n_layer || n > c->n_slots || n > 256 || c->outstanding ||
         c->asked_wide)
@@ -1147,15 +1240,21 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
             pf_collect(c, p);
     }
     int32_t s[256];
-    /* hits first, so that they are stamped before any victim is chosen */
+    int host[256];
+    /* hits first, so that they are stamped before any victim is chosen;
+       for the GPU path, GPU-visible hits are stamped before any host-slot
+       hit is swapped in, so a swap never picks another hit of this request */
     for (size_t i = 0; i < n; i++) {
         if (ids[i] >= c->j->h.n_expert) {
             pthread_mutex_unlock(&c->api_lock);
             return -1;
         }
         s[i] = c->where[base + ids[i]];
-        ready[i] = s[i] != NONE;
-        if (s[i] != NONE) {
+        host[i] = s[i] != NONE && gpu && c->gpu_limit > 0 &&
+                  s[i] >= c->gpu_limit;
+        ready[i] = 0;
+        if (s[i] != NONE && !host[i]) {
+            ready[i] = 1;
             /* a read ahead for this very layer: counted once */
             if (c->pf_flag[s[i]] == 1 && pf_here[layer & 1] &&
                 c->pf_layer[layer & 1] == layer) {
@@ -1166,6 +1265,18 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
             c->st.hits++;
         }
     }
+    if (gpu && c->gpu_limit > 0)
+        for (size_t i = 0; i < n; i++) {
+            if (!host[i])
+                continue;
+            s[i] = gpu_swap_hit(c, s[i]);
+            if (s[i] == NONE) {
+                pthread_mutex_unlock(&c->api_lock);
+                return -1;
+            }
+            ready[i] = 1;
+            c->st.hits++;
+        }
     /* settled too: a set more than one layer ahead, which is of the pass
        before (the last layer's, when this pass reads nothing ahead) */
     for (int p = 0; p < 2; p++)
@@ -1177,16 +1288,23 @@ static int begin_req(struct janas_expert_cache *c, uint32_t layer,
         if (s[i] == NONE) {
             int32_t w = c->where[base + ids[i]];
             if (w != NONE) { /* the same id twice in one request */
+                if (gpu && c->gpu_limit > 0 && w >= c->gpu_limit) {
+                    w = gpu_swap_hit(c, w);
+                    if (w == NONE) {
+                        pthread_mutex_unlock(&c->api_lock);
+                        return -1;
+                    }
+                }
                 s[i] = w;
                 continue;
             }
-            s[i] = janas_ec_load(c, layer, ids[i]);
+            s[i] = janas_ec_load(c, layer, ids[i], gpu);
             if (s[i] == NONE) {
                 /* every free slot of its class held by reads ahead:
                    settled, and free to go */
                 for (int p = 0; p < 2; p++)
                     pf_settle(c, p);
-                s[i] = janas_ec_load(c, layer, ids[i]);
+                s[i] = janas_ec_load(c, layer, ids[i], gpu);
             }
             if (s[i] != NONE && c->req_new)
                 c->req_new[c->n_req_new++] = s[i];
@@ -1217,7 +1335,7 @@ int janas_expert_cache_begin(struct janas_expert_cache *c, uint32_t layer,
         c->asked_wide = rc >= 0;
         return rc;
     }
-    return begin_req(c, layer, ids, n, slots, ready, 0);
+    return begin_req(c, layer, ids, n, slots, ready, 0, 0);
 }
 
 void janas_expert_cache_demote(struct janas_expert_cache *c, uint32_t layer,
@@ -1330,7 +1448,7 @@ int janas_expert_cache_fetch_many(struct janas_expert_cache *c, uint32_t layer,
     uint8_t ready[256];
     for (size_t i = 0; i < n; i += 256) {
         size_t k = n - i < 256 ? n - i : 256;
-        if (begin_req(c, layer, ids + i, k, slots + i, ready, i > 0) < 0)
+        if (begin_req(c, layer, ids + i, k, slots + i, ready, i > 0, 1) < 0)
             return -1;
         if (janas_expert_cache_finish(c) != 0)
             return -1;

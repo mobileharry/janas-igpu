@@ -33,15 +33,24 @@ size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols)
     return 0;
 }
 
+static int chunk_prefill_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *c = getenv("JANAS_CHUNK_PREFILL");
+        on = c && atoi(c) > 0;
+    }
+    return on;
+}
+
 /* JANAS_CHUNK_PREFILL=1 asks for the larger chunk (JANAS_CHUNK_SIZE, 1024
    by default); otherwise the whole-token passes keep their 256-token block */
 uint32_t janas_gt_tok_block(void)
 {
     static int nb = -1;
     if (nb < 0) {
-        const char *cp = getenv("JANAS_CHUNK_PREFILL");
         long b = 256;
-        if (cp && atoi(cp) > 0) {
+        if (chunk_prefill_on()) {
             const char *cs = getenv("JANAS_CHUNK_SIZE");
             b = cs && atol(cs) > 0 ? atol(cs) : 1024;
             if (b < 256)
@@ -54,15 +63,9 @@ uint32_t janas_gt_tok_block(void)
     return (uint32_t)nb;
 }
 
-/* rows of logits a block may ask for (all of a block's tokens): the
-   buffer stays 256 rows at most, so that a 1024-token chunk does not hold
-   its vocabulary for every token */
-#define GT_LOGITS_ROWS 256u
-
 #if defined(JANAS_GPU_SPV) && __has_include(<vulkan/vulkan.h>)
 
 #include "norm_quant.h"  /* janas_spv_norm_quant */
-#include "gdn_chunk.h"   /* janas_spv_gdn_chunk */
 #include "qk_rope.h"     /* janas_spv_qk_rope */
 #include "attn_decode.h" /* janas_spv_attn_decode */
 #include "attn_merge.h"  /* janas_spv_attn_merge */
@@ -299,8 +302,9 @@ static int check_hc(const struct janas_gpu *g,
        token within the cache's runs */
     if (md->ix_heads) {
         uint32_t d = md->ix_dim, r = md->ix_ratio;
-        if (!md->att_in || !md->ix_rope || d > 256 || d % 8 ||
-            md->ix_heads * d > 2048 || md->n_rot > d || md->n_rot % 2 ||
+        if ((!md->att_in && !md->ix_ring) || !md->ix_rope || d > 256 ||
+            d % 8 || md->ix_heads * d > 2048 || md->n_rot > d ||
+            md->n_rot % 2 ||
             r == 0 || r > 256 || md->ix_top % r || md->ix_top == 0)
             return fail(err, len,
                         "a sparse attention of a shape the shaders do not "
@@ -315,7 +319,10 @@ static int check_hc(const struct janas_gpu *g,
                 !janas_gt_addr_of(g, ly->ix_k, (size_t)d * md->dm * 2) ||
                 !janas_gt_addr_of(g, ly->ix_qn, (size_t)d * 4) ||
                 !janas_gt_addr_of(g, ly->ix_kn, (size_t)d * 4) ||
-                !janas_gt_addr_of(g, ly->ix_raw, (size_t)md->cap * d * 2) ||
+                !janas_gt_addr_of(g, ly->ix_raw,
+                                  (size_t)(md->ix_ring ? md->ix_ring
+                                                       : md->cap) *
+                                      d * 2) ||
                 !janas_gt_addr_of(g, ly->ix_pool,
                                   (size_t)((md->cap + r - 1) / r) * d * 4))
                 return fail(err, len,
@@ -539,17 +546,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     }
     size_t full = (size_t)md->n_head * t->nch * (md->hd + 2);
     t->nb = force_nb ? force_nb : janas_gt_tok_block();
-    {
-        const char *lr = getenv("JANAS_GPU_LOGITS_ROWS");
-        long rows = lr ? atol(lr) : 1;
-        if (rows < 1)
-            rows = 1;
-        if (rows > (long)GT_LOGITS_ROWS)
-            rows = (long)GT_LOGITS_ROWS;
-        if (rows > (long)t->nb)
-            rows = (long)t->nb;
-        t->logits_rows = (uint32_t)rows;
-    }
+    t->logits_rows = 1;
     if (md->n_expert && md->n_expert <= GT_GPLAN_MAX_EXPERTS) {
         t->lp_used = calloc((size_t)md->n_layer * 64u, 1);
         t->lp_prev = calloc((size_t)md->n_layer * 64u, 1);
@@ -570,12 +567,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
        their buffers in whole groups, the rest zero */
     t->ffp = (md->ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
-    {
-        const char *e = getenv("JANAS_GPU_2PASS");
-        /* asked for only: the two passes double every matrix product's
-           work; the single pass meets the CPU's perplexity within 0.5% */
-        t->two_pass = e && atoi(e) > 0;
-    }
+    t->two_pass = 0;
     t->o_x = take(&at, nb * md->dm * 4);
     t->o_x1 = md->hc ? 0 : take(&at, nb * md->dm * 4); /* the other buffer */
     t->o_q256 = take(&at, nb * big / JANAS_QK * 320);
@@ -637,9 +629,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     t->o_hid = md->hc ? 0 : take(&at, nb * md->dm * 4);
     if (md->hc) {
         size_t hd = (size_t)md->hc * md->dm, r = md->hc_rank;
-        const char *mx = getenv("JANAS_PRECISE_MIX_F32"),
-                   *cp = getenv("JANAS_CHUNK_PREFILL");
-        int f32m = mx ? atoi(mx) > 0 : (cp && atoi(cp) > 0);
+        int f32m = chunk_prefill_on();
         t->o_res = take(&at, nb * hd * 4);
         t->o_hxn = take(&at, nb * hd * 4);
         t->o_hxb = f32m ? 0 : take(&at, nb * hd * 4);
@@ -653,7 +643,10 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->o_ixq = take(&at, nb * md->ix_heads * d * 4);
             t->o_ixk = take(&at, nb * d * 4);
             t->o_ixrope = take(&at, (nb + nb / r + 2) * md->n_rot * 4);
-            t->o_ixsc = take(&at, nb * t->ix_nbs * 4);
+            t->o_ixsc = janas_gt_ixsc_shared(md->long_ctx, t->part_floats,
+                                             nb, t->ix_nbs)
+                            ? t->o_part
+                            : take(&at, nb * t->ix_nbs * 4);
             t->o_ixlist = take(&at, nb * t->ix_ls * 4);
         }
         if (md->ng_layer < md->n_layer) {
@@ -851,9 +844,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
                                 &t->sm_gl, &t->p_gl, 0) != VK_SUCCESS ||
           janas_g_make_pipeline(g, janas_spv_gdn_rec, sizeof(janas_spv_gdn_rec),
                                 &t->sm_gr, &t->p_gr, 0) != VK_SUCCESS ||
-          janas_g_make_pipeline(g, janas_spv_gdn_chunk,
-                                sizeof(janas_spv_gdn_chunk), &t->sm_gk,
-                                &t->p_gk, 0) != VK_SUCCESS ||
           janas_g_make_pipeline(g, janas_spv_gdn_gate,
                                 sizeof(janas_spv_gdn_gate), &t->sm_gg, &t->p_gg,
                                 0) != VK_SUCCESS ||
@@ -1087,16 +1077,14 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     janas_gt_free_gseg(g, t);
     if (t->cb_rows)
         g->vkFreeCommandBuffers(g->dev, g->cp, 1, &t->cb_rows);
-    VkPipeline p[21] = {t->p_nq, t->p_qk,  t->p_at, t->p_am, t->p_gc,
+    VkPipeline p[20] = {t->p_nq, t->p_qk,  t->p_at, t->p_am, t->p_gc,
                         t->p_gs, t->p_gl,  t->p_gr, t->p_gg, t->p_tk,
                         t->p_ga, t->p_cb,  t->p_sm, t->p_gb, t->p_gx,
-                        t->p_pl, t->p_at2, t->p_pa, t->p_hd, t->p_att,
-                        t->p_gk};
-    VkShaderModule s[21] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
+                        t->p_pl, t->p_at2, t->p_pa, t->p_hd, t->p_att};
+    VkShaderModule s[20] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
                             t->sm_gs, t->sm_gl,  t->sm_gr, t->sm_gg, t->sm_tk,
                             t->sm_ga, t->sm_cb,  t->sm_sm, t->sm_gb, t->sm_gx,
-                            t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att,
-                            t->sm_gk};
+                            t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att};
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
     janas_gt_tier_destroy(g, t);
@@ -1109,7 +1097,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     t->lp_used = NULL;
     free(t->lp_prev);
     t->lp_prev = NULL;
-    for (int i = 0; i < 21; i++) {
+    for (int i = 0; i < 20; i++) {
         if (p[i])
             g->vkDestroyPipeline(g->dev, p[i], NULL);
         if (s[i])
@@ -1231,8 +1219,9 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
             if (janas_gt_rec_gdn(g, t, md, ly, l, bound, YWO, n) != 0)
                 return -1;
         } else {
+            VkDeviceAddress A = 0;
             if (md->att_in) {
-                VkDeviceAddress A = janas_gt_addr_of(
+                A = janas_gt_addr_of(
                     g, md->att_in, (size_t)(ly->slot + 1) * t->nb * md->dm * 4);
                 if (!A)
                     return -1;
@@ -1244,16 +1233,15 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
                 janas_gt_push(g, &pa, sizeof(pa));
                 g->vkCmdDispatch(g->cb, (pa.n + 255) / 256, 1, 1);
                 janas_g_compute_barrier(g);
-                /* the sparse attention's positions, from that input */
+            }
+            if (md->ix_heads) {
+                /* the sparse attention's positions, from that input (in
+                   128K ring mode there is no att_in: XNF is the input) */
                 static int precise_qsa = -1;
-                if (precise_qsa < 0) {
-                    const char *e = getenv("JANAS_PRECISE_MIX_F32"),
-                               *c = getenv("JANAS_CHUNK_PREFILL");
-                    precise_qsa = e ? atoi(e) > 0 : (c && atoi(c) > 0);
-                }
-                if (md->ix_heads &&
-                    janas_gt_rec_qsa(g, t, md, ly, bound,
-                                     precise_qsa
+                if (precise_qsa < 0)
+                    precise_qsa = chunk_prefill_on();
+                if (janas_gt_rec_qsa(g, t, md, ly, bound,
+                                     (!md->att_in || precise_qsa)
                                          ? XNF
                                          : A + (VkDeviceAddress)ly->slot *
                                                    t->nb * md->dm * 4,
@@ -1787,10 +1775,7 @@ int janas_gpu_tok_run(struct janas_gpu *g, struct janas_gpu_tok *t,
        plan on the GPU each segment from the layer's address table */
     t->layer_plan = md->n_expert && md->n_expert <= GT_GPLAN_MAX_EXPERTS &&
                     !t->n_slot && !t->local && t->p_pl && md->fetch && t->lp_used &&
-                    t->lp_prev &&
-                    md->fetch_max >= md->n_expert &&
-                    !(getenv("JANAS_GPU_LAYER_PLAN") &&
-                      atoi(getenv("JANAS_GPU_LAYER_PLAN")) == 0);
+                    t->lp_prev && md->fetch_max >= md->n_expert;
     /* a mixture whose experts the tier holds all: read in at its first
        pass, then its passes whole, unless the router's choices are
        watched */
@@ -1946,10 +1931,7 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
         return 1;
     t->layer_plan = md->n_expert && md->n_expert <= GT_GPLAN_MAX_EXPERTS &&
                     !t->n_slot && !t->local && t->p_pl && md->fetch && t->lp_used &&
-                    t->lp_prev &&
-                    md->fetch_max >= md->n_expert &&
-                    !(getenv("JANAS_GPU_LAYER_PLAN") &&
-                      atoi(getenv("JANAS_GPU_LAYER_PLAN")) == 0);
+                    t->lp_prev && md->fetch_max >= md->n_expert;
     t->lp_layer = UINT32_MAX;
     /* each block's attention in the runs its own pass would take */
     uint32_t nch[JANAS_GT_GROUP_MAX], lmax = 0;

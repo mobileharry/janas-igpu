@@ -432,7 +432,7 @@ static void gtok_read_ahead(void *ctx, uint32_t layer, const uint32_t *ids,
                             uint32_t n)
 {
     struct janas_llm_model *m = ctx;
-    janas_expert_cache_prefetch(m->cache, layer, ids, n, m->pf_max);
+    janas_expert_cache_prefetch_gpu(m->cache, layer, ids, n, m->pf_max);
 }
 
 static void gtok_prefetch(void *ctx, uint32_t layer, const uint32_t *want,
@@ -445,7 +445,7 @@ static void gtok_prefetch(void *ctx, uint32_t layer, const uint32_t *want,
             ids[e] = e;
         want = ids, n = m->n_expert;
     }
-    janas_expert_cache_prefetch(m->cache, layer, want, n, n);
+    janas_expert_cache_prefetch_gpu(m->cache, layer, want, n, n);
 }
 
 /* the MTP block's experts: its own cache and layer index (mtp_cl: 0 in
@@ -481,14 +481,10 @@ static int build_mtp(struct janas_llm_model *m, char *err, size_t len)
 {
     m->gtok_mtp_state = 0;
     m->gtok_md.has_mtp = 0;
-    /* the MTP block's GPU layer: with the chunk prefill, or asked for;
-       JANAS_GPU_MTP=0 turns it off (its prompt path fills the KV only) */
+    /* the MTP block's GPU layer: with the chunk prefill */
     {
-        const char *m = getenv("JANAS_GPU_MTP"),
-                   *c = getenv("JANAS_CHUNK_PREFILL");
-        if (m && atoi(m) <= 0)
-            return 0;
-        if (!(m && atoi(m) > 0) && !(c && atoi(c) > 0))
+        const char *c = getenv("JANAS_CHUNK_PREFILL");
+        if (!(c && atoi(c) > 0))
             return 0;
     }
     if (!m->mtp || !m->a->hc || m->n_expert <= 1 || !m->mtp_cache ||
@@ -718,30 +714,78 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
     }
     if (m->ix_heads && m->n_attn) {
         size_t tokb = janas_gt_tok_block();
-        size_t ab =
-            ((size_t)m->n_attn * tokb * m->d_model * 4 + 4095) &
-            ~(size_t)4095;
-        if (!m->gtok_att_in) {
-            m->gtok_att_in = janas_aligned_alloc(4096, ab);
-            if (!m->gtok_att_in ||
-                janas_gpu_import(m->gpu, m->gtok_att_in, ab) != 0) {
-                janas_aligned_free(m->gtok_att_in);
-                m->gtok_att_in = NULL;
-                snprintf(err, len, "no room for the indexer's inputs");
-                return -1;
+        /* 128K on a shared host: import only a ring of the indexer's raw
+           keys (one row per position modulo its power-of-two size, enough
+           for a group of blocks plus the tail of a partial one) instead of
+           all n_ctx rows, and keep att_in off (the chunk path feeds the
+           indexer from XNF); the host's full array is written back after
+           each GPU pass for CPU decode, checkpoints and state save/load */
+        int ring = m->long_ctx && m->gpu && !m->gpu_off &&
+                   janas_gpu_shares_host(m->gpu);
+        if (!ring) {
+            size_t ab =
+                ((size_t)m->n_attn * tokb * m->d_model * 4 + 4095) &
+                ~(size_t)4095;
+            if (!m->gtok_att_in) {
+                m->gtok_att_in = janas_aligned_alloc(4096, ab);
+                if (!m->gtok_att_in ||
+                    janas_gpu_import(m->gpu, m->gtok_att_in, ab) != 0) {
+                    janas_aligned_free(m->gtok_att_in);
+                    m->gtok_att_in = NULL;
+                    snprintf(err, len, "no room for the indexer's inputs");
+                    return -1;
+                }
             }
+            md->att_in = m->gtok_att_in;
+        } else {
+            md->att_in = NULL;
         }
-        md->att_in = m->gtok_att_in;
         /* the sparse attention on the GPU: the indexer's keys where it
            reads them, the cos and sin of a piece's positions */
         uint32_t r = m->ix_ratio, d = m->ix_dim;
         size_t nbk = (m->n_ctx + r - 1) / r,
-               rb = ((size_t)m->n_attn * m->n_ctx * d * 2 + 4095) &
-                    ~(size_t)4095,
                pb = ((size_t)m->n_attn * nbk * d * 4 + 4095) & ~(size_t)4095;
+        size_t rows = m->n_ctx;
+        if (ring) {
+            size_t need = janas_llm_model_group_max(m);
+            if (need < tokb)
+                need = tokb;
+            need += r;
+            rows = janas_long_ctx_ring_rows((uint32_t)need);
+            if (!m->gtok_ix_ring) {
+                size_t rb = ((size_t)m->n_attn * rows * d * 2 + 4095) &
+                            ~(size_t)4095;
+                m->gtok_ix_ring = janas_aligned_alloc(4096, rb);
+                if (!m->gtok_ix_ring ||
+                    janas_gpu_import(m->gpu, m->gtok_ix_ring, rb) != 0) {
+                    janas_aligned_free(m->gtok_ix_ring);
+                    m->gtok_ix_ring = NULL;
+                    snprintf(err, len,
+                             "no room for the indexer's raw-key ring");
+                    return -1;
+                }
+                m->gtok_ix_ring_rows = (uint32_t)rows;
+            }
+            md->ix_ring = (uint32_t)rows;
+            for (uint32_t l = 0; l < m->n_layer; l++) {
+                const struct layer *ly = &m->layers[l];
+                if (ly->rec || !ly->ix_q)
+                    continue;
+                m->gtok_layers[l].ix_raw =
+                    m->gtok_ix_ring + (size_t)ly->slot * rows * d;
+            }
+        } else {
+            md->ix_ring = 0;
+            size_t rb = ((size_t)m->n_attn * m->n_ctx * d * 2 + 4095) &
+                        ~(size_t)4095;
+            if (!m->gtok_ix_in &&
+                janas_gpu_import(m->gpu, m->seq0.ix_raw, rb) != 0) {
+                snprintf(err, len, "the indexer's keys cannot be imported");
+                return -1;
+            }
+        }
         if (!m->gtok_ix_in) {
-            if (janas_gpu_import(m->gpu, m->seq0.ix_raw, rb) != 0 ||
-                janas_gpu_import(m->gpu, m->seq0.ix_pool, pb) != 0) {
+            if (janas_gpu_import(m->gpu, m->seq0.ix_pool, pb) != 0) {
                 snprintf(err, len, "the indexer's keys cannot be imported");
                 return -1;
             }
@@ -761,6 +805,29 @@ static int hc_build(struct janas_llm_model *m, char *err, size_t len)
         md->ix_rope = m->gtok_ix_rope;
     }
     return 0;
+}
+
+/* 128K ring mode: the GPU wrote the indexer's raw keys into the ring for
+   positions pos0 .. pos0 + n - 1; bring them into the host's full array,
+   as the CPU path and the state save/load read it. The pool is written
+   directly into seq0.ix_pool (imported whole). */
+static void ix_ring_copy_raw(struct janas_llm_model *m, uint32_t pos0,
+                             uint32_t n)
+{
+    if (!m->gtok_ix_ring || !n)
+        return;
+    uint32_t d = m->ix_dim, rows = m->gtok_ix_ring_rows, mask = rows - 1;
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        const struct layer *ly = &m->layers[l];
+        if (ly->rec || !ly->ix_q)
+            continue;
+        uint16_t *dst = m->seq0.ix_raw + (size_t)ly->slot * m->n_ctx * d;
+        const uint16_t *src =
+            m->gtok_ix_ring + (size_t)ly->slot * rows * d;
+        for (uint32_t j = 0; j < n; j++)
+            memcpy(dst + (size_t)(pos0 + j) * d,
+                   src + (size_t)((pos0 + j) & mask) * d, (size_t)d * 2);
+    }
 }
 
 /* The token's state between the host and the GPU's copy (to_device 1:
@@ -812,9 +879,10 @@ static int sync_state(struct janas_llm_model *m, int to_device)
         return -1;
     if (m->gtok_ix_in && to_device) {
         size_t nbk = (m->n_ctx + m->ix_ratio - 1) / m->ix_ratio;
-        if (janas_gpu_sync(g, m->seq0.ix_raw,
-                           (size_t)m->n_attn * m->n_ctx * m->ix_dim * 2,
-                           1) != 0 ||
+        if ((!m->gtok_ix_ring &&
+             janas_gpu_sync(g, m->seq0.ix_raw,
+                            (size_t)m->n_attn * m->n_ctx * m->ix_dim * 2,
+                            1) != 0) ||
             janas_gpu_sync(g, m->seq0.ix_pool,
                            (size_t)m->n_attn * nbk * m->ix_dim * 4, 1) != 0)
             return -1;
@@ -1293,9 +1361,9 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .vmap_mod = m->vmap_mod,
         .ssm_state = m->cur->ssm_buf,
         .conv_state = m->cur->conv_buf,
-        .log_mixed = m->a->rec ? m->cur->log_mixed : NULL,
-        .log_beta = m->a->rec ? m->cur->log_beta : NULL,
-        .log_decay = m->a->rec ? m->cur->log_decay : NULL,
+        .log_mixed = m->a->rec && !m->long_ctx ? m->cur->log_mixed : NULL,
+        .log_beta = m->a->rec && !m->long_ctx ? m->cur->log_beta : NULL,
+        .log_decay = m->a->rec && !m->long_ctx ? m->cur->log_decay : NULL,
         .log_rows = JANAS_LLM_MAX_BLOCK,
         .n_expert = moe ? m->n_expert : 0,
         .k = moe ? m->k_use : 0,
@@ -1328,6 +1396,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .watched = moe ? gtok_watched : NULL,
         .ctx = m,
         .ng_layer = m->n_layer};
+    m->gtok_md.long_ctx = janas_long_ctx(m->gtok_md.cap);
     if (m->a->hc && hc_build(m, err, len) != 0)
         return -1;
     build_mtp(m, err, len);
@@ -1359,6 +1428,16 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         uint32_t nb = step[i] ? step[i] : def;
         if (i && nb >= def)
             continue;
+        if (m->long_ctx && nb < def) {
+            /* the 128K profile must not shrink the chunk silently: a
+               smaller nb changes prefill speed and the memory tradeoffs */
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "gpu token: no silent step-down at 128K (nb %u "
+                        "failed: %s)\n",
+                        def, err);
+            break;
+        }
         m->gtok = janas_gpu_tok_create_block(m->gpu, &m->gtok_md, nb, err, len);
         if (m->gtok) {
             if (i && getenv("JANAS_GPU_VERBOSE"))
@@ -1587,6 +1666,30 @@ static int mgrp_prep(void *c, uint32_t b, const float **x, const float **cs,
     return 0;
 }
 
+/* The raw keys of a partial block before pos0 are in the host array (CPU
+   decode, a restored state or checkpoints): bring the block's rows into
+   the ring before a GPU pass whose first position is not aligned to r. */
+static void ix_ring_preload_raw(struct janas_llm_model *m, uint32_t pos0)
+{
+    if (!m->gtok_ix_ring || !pos0 || !m->ix_ratio)
+        return;
+    uint32_t r = m->ix_ratio, start = pos0 / r * r;
+    if (start == pos0)
+        return;
+    uint32_t d = m->ix_dim, rows = m->gtok_ix_ring_rows, mask = rows - 1;
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        const struct layer *ly = &m->layers[l];
+        if (ly->rec || !ly->ix_q)
+            continue;
+        const uint16_t *src =
+            m->seq0.ix_raw + (size_t)ly->slot * m->n_ctx * d;
+        uint16_t *dst = m->gtok_ix_ring + (size_t)ly->slot * rows * d;
+        for (uint32_t p = start; p < pos0; p++)
+            memcpy(dst + (size_t)(p & mask) * d,
+                   src + (size_t)p * d, (size_t)d * 2);
+    }
+}
+
 static int mgrp_done(void *c, uint32_t b, const float *hidden)
 {
     struct mgrp *q = c;
@@ -1608,14 +1711,8 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
                     n, pos0);
         return 1;
     }
-    /* from here the whole pass takes the prompt: 2 where not as a group;
-       qwen4exp's streams join it unless JANAS_HC_GROUP_GPU=0 */
-    static int hc_group = -1;
-    if (hc_group < 0) {
-        const char *e = getenv("JANAS_HC_GROUP_GPU");
-        hc_group = e ? atoi(e) > 0 : 1;
-    }
-    if ((m->hc_n && !hc_group) || m->ple_dim || m->a->swa)
+    /* from here the whole pass takes the prompt: 2 where not as a group */
+    if (m->ple_dim || m->a->swa)
         return 2;
     /* the pieces the GPU takes: its own chunk (gpu_blk), each in pieces
        as long as the token buffer allows (janas_gpu_tok_block_at) */
@@ -1644,6 +1741,7 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
         m->gtok_push++;
         m->gtok_where = JANAS_GT_SAME;
     }
+    ix_ring_preload_raw(m, pos0);
     struct mgrp q = {
         .m = m, .prep = prep, .ctx = ctx, .hid = hid, .r0 = r0, .len = len};
     int rc = janas_gpu_tok_group(m->gpu, m->gtok, &m->gtok_md, nbk, pos, len,
@@ -1675,6 +1773,7 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
     }
     if (m->gtok_dev)
         m->gtok_where = JANAS_GT_DEV;
+    ix_ring_copy_raw(m, pos0, n);
     m->gtok_runs[2] += nbk;
     return 0;
 }
@@ -1709,6 +1808,7 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
     /* qwen4exp's n-gram embeddings: the block's rows of the table */
     if (m->hc_n && janas_m_hc_ng_begin(m, m->gtok_tokens, n, pos) != 0)
         return -1;
+    ix_ring_preload_raw(m, pos);
     for (uint32_t j = 0, k; j < n; j += k) {
         uint32_t nb = janas_gpu_tok_block_at(m->gtok, &m->gtok_md, pos + j);
         k = n - j < nb ? n - j : nb;
@@ -1777,6 +1877,8 @@ int janas_m_gpu_token(struct janas_llm_model *m, uint32_t pos, uint32_t n,
                                                       janas_gt_tok_block() *
                                                       m->d_model,
                                  k, pos + j);
+        if (m->gtok_ix_ring)
+            ix_ring_copy_raw(m, pos + j, k);
         if (ix_piece(m, pos + j, k, 0) != 0)
             return -2;
     }

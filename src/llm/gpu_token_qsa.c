@@ -30,7 +30,9 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     VkDeviceAddress B = t->buf.addr, POS = B + t->o_pos;
     uint32_t dm = md->dm, d = md->ix_dim, nh = md->ix_heads, r = md->ix_ratio;
     VkDeviceAddress RAW = janas_gt_addr_of(g, ly->ix_raw,
-                                           (size_t)md->cap * d * 2),
+                                           (size_t)(md->ix_ring ? md->ix_ring
+                                                                : md->cap) *
+                                               d * 2),
                     POOL = janas_gt_addr_of(g, ly->ix_pool,
                                             (size_t)t->ix_nbs * d * 4),
                     WQ = janas_gt_addr_of(g, ly->ix_q, (size_t)nh * d * dm * 2),
@@ -45,7 +47,9 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_gt_rec_bf16(g, bound, WK, xb, B + t->o_ixk, d, dm, d, n, 1.0f);
     janas_g_compute_barrier(g);
     struct push_ixp pp = {
-        .nh = nh, .d = d, .n_rot = md->n_rot, .qs = nh * d, .eps = md->eps};
+        .nh = nh, .d = d, .n_rot = md->n_rot, .qs = nh * d,
+        .raw_mask = md->ix_ring ? md->ix_ring - 1u : 0xffffffffu,
+        .eps = md->eps};
     janas_g_push_addr(pp.q, B + t->o_ixq);
     janas_g_push_addr(pp.k, B + t->o_ixk);
     janas_g_push_addr(pp.qn, QN);
@@ -58,7 +62,9 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
     /* the blocks completed: at most n / r + 1 of them from pos / r on */
     struct push_ixl pl = {
-        .d = d, .r = r, .n = n, .n_rot = md->n_rot, .rb = n, .eps = md->eps};
+        .d = d, .r = r, .n = n, .n_rot = md->n_rot, .rb = n,
+        .raw_mask = md->ix_ring ? md->ix_ring - 1u : 0xffffffffu,
+        .eps = md->eps};
     janas_g_push_addr(pl.raw, RAW);
     janas_g_push_addr(pl.kn, KN);
     janas_g_push_addr(pl.rope, B + t->o_ixrope);

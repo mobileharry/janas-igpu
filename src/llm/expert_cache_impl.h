@@ -138,6 +138,12 @@ struct janas_expert_cache {
     uint8_t *key_cls, *slot_cls;
 
     int32_t *where; /* (layer, expert) -> slot, n_layer * n_expert */
+    /* 128K shared host: only slots below gpu_limit are imported into the
+       GPU's address space; the rest stay host-only for the CPU path and are
+       swapped into a GPU slot when the whole-token GPU path asks for them.
+       0: every slot is GPU-visible. */
+    int32_t gpu_limit;
+    uint8_t *swap_buf; /* one slot, for the swap */
     /* slot -> made over (janas_expert_cache_claim), 0 as each read leaves
        it */
     uint8_t *made;
@@ -242,8 +248,10 @@ static inline int janas_ec_holds_all(const struct janas_expert_cache *c)
 
 double janas_ec_now(void);
 /* Assigns a slot to (layer, expert) and queues its read: NONE if its class
-   has none to give. */
-int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e);
+   has none to give. gpu: the request comes from the whole-token GPU path,
+   which may only use slots below c->gpu_limit. */
+int32_t janas_ec_load(struct janas_expert_cache *c, uint32_t layer, uint32_t e,
+                      int gpu);
 /* Where slot s starts in the arena. */
 uint8_t *janas_ec_slot_addr(const struct janas_expert_cache *c, int32_t s);
 /* Reads the queued jobs to the end, on the calling thread. */

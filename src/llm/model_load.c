@@ -1364,6 +1364,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     m->n_ctx = o->n_ctx;
     if (m->n_ctx_train && m->n_ctx > m->n_ctx_train)
         m->n_ctx = m->n_ctx_train;
+    m->long_ctx = janas_long_ctx(m->n_ctx);
     /* Gemma 4's assistant is opened last, over the caches it reads */
     int assist = o->mtp_path && !o->no_mtp && janas_m_assist_is(o->mtp_path);
     /* the draft head's lowest token ids: the caller's, JANAS_DRAFT_VOCAB
@@ -1409,8 +1410,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
                 cpu = o->min_block;
             if (m->blk > cpu)
                 m->blk = cpu;
-            const char *ch = getenv("JANAS_GPU_CPU_HEAD");
-            m->gpu_cpu_head = !ch || atoi(ch) != 0;
+            m->gpu_cpu_head = 1;
         }
     }
     /* the sliding-window layers keep a ring of positions, not the whole
@@ -1529,9 +1529,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
     size_t G = m->gpu_blk > B ? m->gpu_blk : B;
     size_t inner = m->d_inner > qd ? m->d_inner : qd;
     size_t bigw = m->qkvz_dim > 2 * qd ? m->qkvz_dim : 2 * qd;
-    const char *p2 = getenv("JANAS_PRECISE_2PASS");
-    /* asked for only: the CPU path keeps the production single pass */
-    m->precise_2pass = p2 && atoi(p2) > 0;
+    m->precise_2pass = 0;
     m->x = out_alloc(m, B * dm * sizeof(float)); /* the GPU reads it */
     m->xn = out_alloc(m, B * dm * sizeof(float));
     m->q = out_alloc(m, B * qd * sizeof(float));
@@ -2136,8 +2134,19 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
            CPU read stale outputs, a Quadro RTX 5000 garbled its answers
            (issue #17) */
         if (janas_gpu_shares_host(m->gpu))
-            for (int i = 0; i < m->n_out; i++)
+            for (int i = 0; i < m->n_out; i++) {
+                /* 128K: the GPU prompt groups run blocks longer than
+                   JANAS_LLM_MAX_BLOCK and never replay or log a block; the
+                   recurrent logs' 63 MB stay on the host for the CPU path
+                   and checkpoints (single-token and draft passes refuse
+                   when a log is needed, falling back to the CPU) */
+                if (m->long_ctx && m->a->rec &&
+                    (m->out[i].p == m->cur->log_mixed ||
+                     m->out[i].p == m->cur->log_beta ||
+                     m->out[i].p == m->cur->log_decay))
+                    continue;
                 janas_gpu_import(m->gpu, m->out[i].p, m->out[i].bytes);
+            }
     }
     if (o->no_npu)
         snprintf(m->npu_why, sizeof m->npu_why,
@@ -2222,6 +2231,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_gpu_destroy(m->gpu); /* before the memory it imported; frees
                                   the resident region it allocated */
     janas_aligned_free(m->gtok_att_in);
+    janas_aligned_free(m->gtok_ix_ring);
     free(m->gtok_ix_rope);
     janas_expert_cache_destroy(m->cache);
     janas_m_iqt_free(m);
@@ -2742,21 +2752,32 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
         if (getenv("JANAS_GPU_VERBOSE"))
             fprintf(stderr, "arena: %.1f GB in the GPU driver's memory%s\n",
                     bytes / 1e9, in_place ? " (in place)" : "");
-    } else if (janas_m_huge_pages((void *)a, bytes),
-               janas_m_gpu_import(m, a, bytes, slot) == 0) {
-        m->arena_gpu = 1;
-        m->arena_loads = loads;
-        m->arena_in_place = in_place;
-        if (getenv("JANAS_GPU_VERBOSE"))
-            fprintf(stderr, "arena: %.1f GB imported%s\n", bytes / 1e9,
-                    in_place ? " (in place)" : "");
     } else {
-        m->arena_gpu = -1; /* no room for it: the CPU goes on alone */
-        if (getenv("JANAS_GPU_VERBOSE"))
-            fprintf(stderr,
-                    "arena: %.1f GB not imported: the experts stay "
-                    "on the CPU\n",
-                    bytes / 1e9);
+        uint64_t use_bytes = bytes;
+        if (in_place && m->long_ctx && m->cache &&
+            !getenv("JANAS_GPU_ALLOC")) {
+            uint64_t lim = janas_expert_cache_gpu_prefix(
+                m->cache, janas_expert_cache_gpu_prefix_budget());
+            if (lim && lim < bytes)
+                use_bytes = lim;
+        }
+        janas_m_huge_pages((void *)a, use_bytes);
+        if (janas_m_gpu_import(m, a, use_bytes, slot) == 0) {
+            m->arena_gpu = 1;
+            m->arena_loads = loads;
+            m->arena_in_place = in_place;
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr, "arena: %.2f GB imported%s%s\n",
+                        use_bytes / 1e9, in_place ? " (in place)" : "",
+                        use_bytes < bytes ? ", 128K shared-host prefix" : "");
+        } else {
+            m->arena_gpu = -1; /* no room for it: the CPU goes on alone */
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "arena: %.1f GB not imported: the experts stay "
+                        "on the CPU\n",
+                        bytes / 1e9);
+        }
     }
 }
 

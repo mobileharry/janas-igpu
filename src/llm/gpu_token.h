@@ -26,6 +26,29 @@
 #include "gpu.h"
 #include "matvec.h"
 
+/* contexts longer than this use the shared-host profiles (128K) */
+#define JANAS_LONG_CTX_THRESHOLD 32768u
+static inline int janas_long_ctx(uint32_t tokens)
+{
+    return tokens > JANAS_LONG_CTX_THRESHOLD;
+}
+
+/* the power-of-two ring rows for the indexer raw keys, at least 256 */
+static inline uint32_t janas_long_ctx_ring_rows(uint32_t need)
+{
+    uint32_t rows = 256;
+    while (rows < need)
+        rows <<= 1;
+    return rows;
+}
+
+/* whether the indexer's scratch can share the part buffer in a long context */
+static inline int janas_gt_ixsc_shared(int long_ctx, size_t part_floats,
+                                        size_t nb, uint32_t ix_nbs)
+{
+    return long_ctx && part_floats >= nb * (size_t)ix_nbs;
+}
+
 /* One layer: host pointers, all in regions the GPU holds. The products'
    tasks give type, weights (and planes), rows and cols; their x, y and
    n_vec are the GPU's own. */
@@ -243,6 +266,11 @@ struct janas_gpu_tok_model {
        caller writes before each run as model_qsa.c turns them; it needs
        att_in */
     uint32_t ix_heads, ix_dim, ix_top, ix_ratio;
+    /* 128K: rows of the GPU-visible ring of the indexer's raw keys (0: the
+       whole n_ctx ix_raw is imported; otherwise a power of two, addressed
+       modulo it) */
+    uint32_t ix_ring;
+    int long_ctx; /* the cache's capacity is above JANAS_LONG_CTX_THRESHOLD */
     const float *ix_rope;
 };
 

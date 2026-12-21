@@ -409,6 +409,13 @@ struct janas_llm_model {
     float *gtok_att_in;
     int gtok_ng_in, gtok_ix_in;
     float *gtok_ix_rope;
+    /* 128K on a shared host: the indexer's raw keys in a GPU-visible ring
+       (one row per position modulo gtok_ix_ring_rows, per attention layer),
+       copied back to seq0.ix_raw after each GPU pass; the full host array
+       stays for CPU decode, state save/load and checkpoints (the GPU imports
+       only this ring, not the whole n_ctx rows) */
+    uint16_t *gtok_ix_ring;
+    uint32_t gtok_ix_ring_rows;
     /* the aligned copy of its Q6_K weights for the GPU (JANAS_GPU_REPACK),
        in the GPU driver's memory, kept for a rebuild */
     uint8_t *gtok_repack;
@@ -440,6 +447,7 @@ struct janas_llm_model {
      */
     uint32_t blk;
     uint32_t gpu_blk; /* GPU chunk size; 0: same as blk */
+    int long_ctx;     /* n_ctx is above JANAS_LONG_CTX_THRESHOLD */
     int gpu_cpu_head; /* the GPU prompt path leaves the output head to CPU */
     uint32_t *tok_first, *tok_fill, *tok_list; /* moe_block's per token rows */
     float *x, *xn, *q, *kk, *vv, *q2, *kk2, *vv2, *att, *router, *rope_cos,
@@ -649,8 +657,6 @@ struct janas_llm_model {
     /* the inputs of the mixes' quantized matrices (an MTP block's), in Q8_K
        (blk x hc_n x d_model / 256); its MTP block's final mix */
     struct janas_block_q8k *hc_q;
-    struct janas_block_q8k *hc_q2;
-    float *hc_tmp;
     const struct janas_jns_tensor *mtp_hco_norm, *mtp_hco_down, *mtp_hco_up;
     /* its n-gram embeddings: the layer (n_layer: none), the longest n-gram,
        heads per length and a head's numbers (a row of the table), the

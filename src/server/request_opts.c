@@ -675,57 +675,6 @@ void srv_reasoning_default(const struct srv_config *cfg,
         p->max_reasoning = cfg->reasoning_budget;
 }
 
-/* --think-force: override the request's reasoning switches; when forced off,
-   also drop its reasoning_effort / enable_thinking from the template vars so
-   the prompt cannot re-enable reasoning behind the server's back. */
-void srv_reasoning_force(struct srv_job *j, int on)
-{
-    j->p.thinking = on;
-    if (!on)
-        j->p.max_reasoning = 0;
-    if (!j->kwargs || !*j->kwargs)
-        return;
-    yyjson_read_err err;
-    yyjson_doc *d = yyjson_read_opts(j->kwargs, strlen(j->kwargs), 0, NULL, &err);
-    if (!d)
-        return;
-    yyjson_val *root = yyjson_doc_get_root(d);
-    if (!root || !yyjson_is_obj(root)) {
-        yyjson_doc_free(d);
-        return;
-    }
-    yyjson_mut_doc *m = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *o = m ? yyjson_mut_obj(m) : NULL;
-    if (!o) {
-        yyjson_mut_doc_free(m);
-        yyjson_doc_free(d);
-        return;
-    }
-    yyjson_mut_doc_set_root(m, o);
-    size_t idx, max;
-    yyjson_val *k, *v;
-    yyjson_obj_foreach(root, idx, max, k, v)
-    {
-        const char *ks = yyjson_get_str(k);
-        if (!ks || !strcmp(ks, "reasoning_effort") ||
-            !strcmp(ks, "enable_thinking"))
-            continue;
-        yyjson_mut_obj_add(o, yyjson_mut_strcpy(m, ks), yyjson_val_mut_copy(m, v));
-    }
-    if (!on)
-        yyjson_mut_obj_add_bool(m, o, "enable_thinking", false);
-    char *w = yyjson_mut_obj_size(o) ? yyjson_mut_write(m, 0, NULL) : NULL;
-    yyjson_mut_doc_free(m);
-    yyjson_doc_free(d);
-    if (w) {
-        free(j->kwargs);
-        j->kwargs = w;
-    } else if (!on) {
-        free(j->kwargs);
-        j->kwargs = strdup("{\"enable_thinking\":false}");
-    }
-}
-
 int srv_reasoning_budget(yyjson_val *root, struct janas_llm_chat_params *p)
 {
     yyjson_val *b = yyjson_obj_get(root, "reasoning_budget_tokens");

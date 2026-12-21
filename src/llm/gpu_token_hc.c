@@ -24,15 +24,14 @@
 #include "ng_gate.h" /* janas_spv_ng_gate */
 #include "ng_conv.h" /* janas_spv_ng_conv */
 
-/* JANAS_PRECISE_MIX_F32=1: the precise path's f32 activation inputs to BF16
-   mixer rows (inferzero hc_mix f32_mode=1 / hc_gemm_f32). */
+/* The precise path's f32 activation inputs to BF16 mixer rows, on with
+   the chunk prefill. */
 static int precise_mix_f32(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("JANAS_PRECISE_MIX_F32"),
-                   *c = getenv("JANAS_CHUNK_PREFILL");
-        on = e ? atoi(e) > 0 : (c && atoi(c) > 0);
+        const char *c = getenv("JANAS_CHUNK_PREFILL");
+        on = c && atoi(c) > 0;
     }
     return on;
 }
@@ -94,10 +93,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     int uk = k < 2 ? ly->hc_up_kind[k] : md->hco_up_kind;
     int ik = k < 2 ? ly->hc_inject_kind[k] : 0;
     /* each stream normalized, and at bf16 where the mixes read bf16 */
-    static int dbg_nomix = -1;
-    if (dbg_nomix < 0)
-        dbg_nomix = getenv("JANAS_DBG_NOMIX") != NULL;
-    int f32mix = precise_mix_f32(), nomix = dbg_nomix;
+    int f32mix = precise_mix_f32();
     static int shown;
     if (!shown && getenv("JANAS_GPU_VERBOSE")) {
         shown = 1;
@@ -105,14 +101,9 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                 "hc mix: dm %u hc %u hd %u r %u kinds d%d u%d i%d inject %d\n",
                 dm, hc, hd, r, dk, uk, ik, inject != NULL);
     }
-    static int q8d = -1;
-    if (q8d < 0) {
-        const char *e = getenv("JANAS_HC_DENSE");
-        q8d = e ? atoi(e) != 0 : 1;
-    }
-    int q8 = q8d && f32mix && dm == 2048 && dk == 2 && uk == 2 &&
+    int q8 = f32mix && dm == 2048 && dk == 2 && uk == 2 &&
              (!inject || ik == 2) && n >= JANAS_GPU_FAST_N &&
-             hd % JANAS_QK == 0 && r % JANAS_QK == 0 && g->pipe_mm80 && !nomix;
+             hd % JANAS_QK == 0 && r % JANAS_QK == 0 && g->pipe_mm80;
     static int shownq8;
     if (!shownq8 && getenv("JANAS_GPU_VERBOSE")) {
         shownq8 = 1;
@@ -133,77 +124,73 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
        beside them, on the same input. Each matrix bf16 or Q8_0 by its own
        kind. Q8_0 mixes on a fast prompt: activations quantized to q32 (in
        the norm above) and the integer-dot tiles of q80_mmq */
-    if (!nomix) {
-        if (q8) {
-            struct janas_matvec_task td = {.type = JANAS_Q8_0,
-                                           .w = down,
-                                           .rows = r,
-                                           .cols = hd,
-                                           .n_vec = n};
-            if (janas_g_record_task(g, bound, &td, r,
-                                    B + t->o_hcq32, B + t->o_lo, r) != 0)
-                q8 = 0;
+    if (q8) {
+        struct janas_matvec_task td = {.type = JANAS_Q8_0,
+                                       .w = down,
+                                       .rows = r,
+                                       .cols = hd,
+                                       .n_vec = n};
+        if (janas_g_record_task(g, bound, &td, r,
+                                B + t->o_hcq32, B + t->o_lo, r) != 0)
+            q8 = 0;
+    }
+    if (!q8)
+        janas_gt_rec_dense(g, bound, dk,
+                           janas_gt_addr_of(g, down,
+                                            janas_gt_hc_bytes(dk, r, hd)),
+                           B + (f32mix ? t->o_hxn : t->o_hxb), B + t->o_lo,
+                           r, hd, r, n, 1.0f / (float)hc);
+    if (inject) {
+        int dj = 0;
+        if (q8 && t->p_inj && hc <= 4) {
+            struct push_inj pi = {.rows = hc,
+                                  .nb = hd / JANAS_QK,
+                                  .nv = n,
+                                  .xs = hd / JANAS_QK,
+                                  .ys = hc};
+            janas_g_push_addr(
+                pi.w, janas_gt_addr_of(g, inject,
+                                       janas_gt_hc_bytes(ik, hc, hd)));
+            janas_g_push_addr(pi.x, B + t->o_hcq32);
+            janas_g_push_addr(pi.y, B + t->o_inj);
+            janas_gt_bind(g, bound, t->p_inj);
+            janas_gt_push(g, &pi, sizeof(pi));
+            g->vkCmdDispatch(g->cb, 1, (n + 31) / 32, 1);
+            dj = 1;
         }
-        if (!q8)
-            janas_gt_rec_dense(g, bound, dk,
-                               janas_gt_addr_of(g, down,
-                                                janas_gt_hc_bytes(dk, r, hd)),
-                               B + (f32mix ? t->o_hxn : t->o_hxb), B + t->o_lo,
-                               r, hd, r, n, 1.0f / (float)hc);
-        if (inject) {
-            int dj = 0;
-            if (q8 && t->p_inj && hc <= 4) {
-                struct push_inj pi = {.rows = hc,
-                                      .nb = hd / JANAS_QK,
-                                      .nv = n,
-                                      .xs = hd / JANAS_QK,
-                                      .ys = hc};
-                janas_g_push_addr(
-                    pi.w, janas_gt_addr_of(g, inject,
-                                           janas_gt_hc_bytes(ik, hc, hd)));
-                janas_g_push_addr(pi.x, B + t->o_hcq32);
-                janas_g_push_addr(pi.y, B + t->o_inj);
-                janas_gt_bind(g, bound, t->p_inj);
-                janas_gt_push(g, &pi, sizeof(pi));
-                g->vkCmdDispatch(g->cb, 1, (n + 31) / 32, 1);
-                dj = 1;
-            }
-            if (!dj)
-                janas_gt_rec_dense(g, bound, ik,
-                                   janas_gt_addr_of(g, inject,
-                                                    janas_gt_hc_bytes(ik, hc, hd)),
-                                   B + (f32mix ? t->o_hxn : t->o_hxb),
-                                   B + t->o_inj, hc, hd, hc, n, 1.0f);
-        }
+        if (!dj)
+            janas_gt_rec_dense(g, bound, ik,
+                               janas_gt_addr_of(g, inject,
+                                                janas_gt_hc_bytes(ik, hc, hd)),
+                               B + (f32mix ? t->o_hxn : t->o_hxb),
+                               B + t->o_inj, hc, hd, hc, n, 1.0f);
     }
     janas_g_compute_barrier(g);
     rec_act(g, t, bound, B + t->o_lo, q8 ? 0 : B + t->o_lob, n * r, 1,
             q8 ? 1.0f / (float)hc : 0.0f);
     janas_g_compute_barrier(g);
-    if (!nomix) {
-        if (q8) {
-            janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
-                                 n, 0.0f);
-            struct janas_matvec_task tu = {.type = JANAS_Q8_0,
-                                           .w = up,
-                                           .rows = hd,
-                                           .cols = r,
-                                           .n_vec = n};
-            if (janas_g_record_task(g, bound, &tu, hd,
-                                    B + t->o_hcq32, B + t->o_hg, hd) != 0) {
-                janas_gt_rec_dense(g, bound, uk,
-                                   janas_gt_addr_of(g, up,
-                                                    janas_gt_hc_bytes(uk, hd, r)),
-                                   B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg,
-                                   hd, r, hd, n, 1.0f);
-            }
-        } else
+    if (q8) {
+        janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
+                             n, 0.0f);
+        struct janas_matvec_task tu = {.type = JANAS_Q8_0,
+                                       .w = up,
+                                       .rows = hd,
+                                       .cols = r,
+                                       .n_vec = n};
+        if (janas_g_record_task(g, bound, &tu, hd,
+                                B + t->o_hcq32, B + t->o_hg, hd) != 0) {
             janas_gt_rec_dense(g, bound, uk,
                                janas_gt_addr_of(g, up,
                                                 janas_gt_hc_bytes(uk, hd, r)),
                                B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg,
                                hd, r, hd, n, 1.0f);
-    }
+        }
+    } else
+        janas_gt_rec_dense(g, bound, uk,
+                           janas_gt_addr_of(g, up,
+                                            janas_gt_hc_bytes(uk, hd, r)),
+                           B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg,
+                           hd, r, hd, n, 1.0f);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_HDM);
     /* the input: the streams' mean, each times sigmoid(its gate), straight

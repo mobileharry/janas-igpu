@@ -3871,7 +3871,11 @@ DOTN(q5_0_dotn_body)(const struct janas_block_q5_0 *w,
  * on twelve threads (24 Oct 2026).
  */
 #define B32XT 288 /* bytes a vector a group: 256 transposed, 8 int32 sums */
-#define B32XT_MAX (48 * 1024)
+/* R37: the transposed vectors were capped at 48 KiB, which for a 2048-wide
+   row (nb 64, 18 KiB a vector) held only two vectors: a pass of 3 or 4
+   tokens then read every Q8_0 matrix twice, once for each group of two.
+   Up to eight vectors now share one read, in a heap buffer per thread. */
+#define B32XT_MAX (288 * 1024)
 
 /* nv vectors' activations transposed (block j's dword r in lane j of
    register r) and their blocks' sums: vector v's group b at xt + B32XT (v
@@ -4067,7 +4071,19 @@ DOTN(b32_multi_rows_t)(const int type, const void *w, size_t row_bytes,
         g = 8;
     if (g < 2 || nv < 2 || rows < 2)
         return 0;
-    _Alignas(32) uint8_t xt[B32XT_MAX];
+    static _Thread_local uint8_t *xt_buf;
+    static _Thread_local size_t xt_cap;
+    size_t need = B32XT * nb * g;
+    if (need > xt_cap) {
+        uint8_t *nbuf = janas_aligned_alloc(64, need);
+        if (!nbuf)
+            return 0;
+        if (xt_buf)
+            janas_aligned_free(xt_buf);
+        xt_buf = nbuf;
+        xt_cap = need;
+    }
+    uint8_t *xt = xt_buf;
     for (size_t v0 = 0; v0 < nv; v0 += g) {
         int n = nv - v0 < g ? (int)(nv - v0) : (int)g;
         const struct janas_block_q8k *xv = x + v0 * xs;

@@ -401,3 +401,510 @@ void janas_bf16_dot4(const uint16_t *w, const float *const x[4], uint32_t n,
     for (int t = 0; t < 4; t++)
         out[t] = janas_bf16_dot(w, x[t], n);
 }
+
+#if defined(__x86_64__)
+__attribute__((target("avx2,fma"), always_inline)) static inline void
+dot4x2_body(const uint16_t *w, size_t row, const float *x, uint32_t n,
+            float out[8], size_t pf)
+{
+    __m256 acc[4][2];
+#pragma GCC unroll 4
+    for (int r = 0; r < 4; r++)
+#pragma GCC unroll 2
+        for (int t = 0; t < 2; t++)
+            acc[r][t] = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv0 = _mm256_loadu_ps(x + i);
+        __m256 xv1 = _mm256_loadu_ps(x + n + i);
+#pragma GCC unroll 4
+        for (int r = 0; r < 4; r++) {
+            if (pf && (i & 31) == 0)
+                _mm_prefetch((const char *)(w + (size_t)r * row + i) + pf,
+                             _MM_HINT_T0);
+            __m128i h = _mm_loadu_si128(
+                (const __m128i *)(const void *)(w + (size_t)r * row + i));
+            __m256 wf = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            acc[r][0] = _mm256_fmadd_ps(wf, xv0, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(wf, xv1, acc[r][1]);
+        }
+    }
+#pragma GCC unroll 4
+    for (int r = 0; r < 4; r++)
+#pragma GCC unroll 2
+        for (int t = 0; t < 2; t++) {
+            __m128 s = _mm_add_ps(
+                _mm256_castps256_ps128(acc[r][t]),
+                _mm256_extractf128_ps(acc[r][t], 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            s = _mm_add_ss(s, _mm_movehdup_ps(s));
+            float v = _mm_cvtss_f32(s);
+            for (uint32_t k = i; k < n; k++)
+                v += janas_u2f((uint32_t)w[(size_t)r * row + k] << 16) *
+                     x[(size_t)t * n + k];
+            out[t * 4 + r] = v;
+        }
+}
+
+__attribute__((target("avx2,fma"))) static void
+dot4x2_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
+            float out[8])
+{
+    dot4x2_body(w, row, x, n, out, 0);
+}
+
+__attribute__((target("avx2,fma"))) static void
+dot4x2_ahead_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
+                  float out[8])
+{
+    dot4x2_body(w, row, x, n, out, row * sizeof(uint16_t) * 4);
+}
+
+__attribute__((target("avx2,fma"), always_inline)) static inline void
+dot2x3_body(const uint16_t *w, size_t row, const float *x, uint32_t n,
+            float out[6], size_t pf)
+{
+    __m256 acc[2][3];
+#pragma GCC unroll 2
+    for (int r = 0; r < 2; r++)
+#pragma GCC unroll 3
+        for (int t = 0; t < 3; t++)
+            acc[r][t] = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv0 = _mm256_loadu_ps(x + i);
+        __m256 xv1 = _mm256_loadu_ps(x + n + i);
+        __m256 xv2 = _mm256_loadu_ps(x + 2 * (size_t)n + i);
+#pragma GCC unroll 2
+        for (int r = 0; r < 2; r++) {
+            if (pf && (i & 31) == 0)
+                _mm_prefetch((const char *)(w + (size_t)r * row + i) + pf,
+                             _MM_HINT_T0);
+            __m128i h = _mm_loadu_si128(
+                (const __m128i *)(const void *)(w + (size_t)r * row + i));
+            __m256 wf = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            acc[r][0] = _mm256_fmadd_ps(wf, xv0, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(wf, xv1, acc[r][1]);
+            acc[r][2] = _mm256_fmadd_ps(wf, xv2, acc[r][2]);
+        }
+    }
+#pragma GCC unroll 2
+    for (int r = 0; r < 2; r++)
+#pragma GCC unroll 3
+        for (int t = 0; t < 3; t++) {
+            __m128 s = _mm_add_ps(
+                _mm256_castps256_ps128(acc[r][t]),
+                _mm256_extractf128_ps(acc[r][t], 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            s = _mm_add_ss(s, _mm_movehdup_ps(s));
+            float v = _mm_cvtss_f32(s);
+            for (uint32_t k = i; k < n; k++)
+                v += janas_u2f((uint32_t)w[(size_t)r * row + k] << 16) *
+                     x[(size_t)t * n + k];
+            out[t * 2 + r] = v;
+        }
+}
+
+__attribute__((target("avx2,fma"))) static void
+dot2x3_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
+            float out[6])
+{
+    dot2x3_body(w, row, x, n, out, 0);
+}
+
+__attribute__((target("avx2,fma"))) static void
+dot2x3_ahead_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
+                  float out[6])
+{
+    dot2x3_body(w, row, x, n, out, row * sizeof(uint16_t) * 2);
+}
+
+/* two rows against four tokens: eight chains, the weights of each row read
+   once for all four; out[t * 2 + r], each the bits of dot_avx2 */
+__attribute__((target("avx2,fma"), always_inline)) static inline void
+dot2x4_body(const uint16_t *w, size_t row, const float *x, uint32_t n,
+            float out[8], size_t pf)
+{
+    __m256 acc[2][4];
+#pragma GCC unroll 2
+    for (int r = 0; r < 2; r++)
+#pragma GCC unroll 4
+        for (int t = 0; t < 4; t++)
+            acc[r][t] = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 xv[4];
+#pragma GCC unroll 4
+        for (int t = 0; t < 4; t++)
+            xv[t] = _mm256_loadu_ps(x + (size_t)t * n + i);
+#pragma GCC unroll 2
+        for (int r = 0; r < 2; r++) {
+            if (pf && (i & 31) == 0)
+                _mm_prefetch((const char *)(w + (size_t)r * row + i) + pf,
+                             _MM_HINT_T0);
+            __m128i h = _mm_loadu_si128(
+                (const __m128i *)(const void *)(w + (size_t)r * row + i));
+            __m256 wf = _mm256_castsi256_ps(
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+#pragma GCC unroll 4
+            for (int t = 0; t < 4; t++)
+                acc[r][t] = _mm256_fmadd_ps(wf, xv[t], acc[r][t]);
+        }
+    }
+#pragma GCC unroll 2
+    for (int r = 0; r < 2; r++)
+#pragma GCC unroll 4
+        for (int t = 0; t < 4; t++) {
+            __m128 s = _mm_add_ps(
+                _mm256_castps256_ps128(acc[r][t]),
+                _mm256_extractf128_ps(acc[r][t], 1));
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+            s = _mm_add_ss(s, _mm_movehdup_ps(s));
+            float v = _mm_cvtss_f32(s);
+            for (uint32_t k = i; k < n; k++)
+                v += janas_u2f((uint32_t)w[(size_t)r * row + k] << 16) *
+                     x[(size_t)t * n + k];
+            out[t * 2 + r] = v;
+        }
+}
+
+__attribute__((target("avx2,fma"))) static void
+dot2x4_pf_avx2(const uint16_t *w, size_t row, const float *x, uint32_t n,
+               float out[8], size_t pf)
+{
+    dot2x4_body(w, row, x, n, out, pf);
+}
+
+/* one row against T tokens (T constant): the weight row read once for all
+   of them, each token's accumulator and tail as dot_avx2 */
+#define BF16_1T_BODY(T, NAME)                                                  \
+    __attribute__((target("avx2,fma"), always_inline)) static inline void      \
+        NAME(const uint16_t *w, const float *x, uint32_t n, size_t pf,        \
+             float out[T])                                                     \
+    {                                                                          \
+        __m256 acc[T];                                                         \
+        _Pragma("GCC unroll 9") for (int t = 0; t < T; t++) acc[t] =          \
+            _mm256_setzero_ps();                                               \
+        uint32_t i = 0;                                                        \
+        for (; i + 8 <= n; i += 8) {                                           \
+            if (pf && (i & 31) == 0)                                           \
+                _mm_prefetch((const char *)(w + i) + pf, _MM_HINT_T0);         \
+            __m128i h =                                                        \
+                _mm_loadu_si128((const __m128i *)(const void *)(w + i));       \
+            __m256 wf = _mm256_castsi256_ps(                                   \
+                _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));              \
+            _Pragma("GCC unroll 9") for (int t = 0; t < T; t++) acc[t] =      \
+                _mm256_fmadd_ps(                                               \
+                    wf, _mm256_loadu_ps(x + (size_t)t * n + i), acc[t]);       \
+        }                                                                      \
+        _Pragma("GCC unroll 9") for (int t = 0; t < T; t++)                    \
+        {                                                                      \
+            __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[t]),              \
+                                  _mm256_extractf128_ps(acc[t], 1));           \
+            s = _mm_add_ps(s, _mm_movehl_ps(s, s));                            \
+            s = _mm_add_ss(s, _mm_movehdup_ps(s));                             \
+            float v = _mm_cvtss_f32(s);                                        \
+            for (uint32_t k = i; k < n; k++)                                   \
+                v += janas_u2f((uint32_t)w[k] << 16) * x[(size_t)t * n + k];   \
+            out[t] = v;                                                        \
+        }                                                                      \
+    }
+
+#define BF16_1T_FN(T)                                                          \
+    BF16_1T_BODY(T, bf16_1x##T##_body)                                         \
+    __attribute__((target("avx2,fma"))) static void bf16_1x##T##_pf(           \
+        const uint16_t *w, const float *x, uint32_t n, float out[T],           \
+        size_t pf)                                                             \
+    {                                                                          \
+        bf16_1x##T##_body(w, x, n, pf, out);                                   \
+    }
+
+BF16_1T_FN(2)
+BF16_1T_FN(3)
+BF16_1T_FN(4)
+BF16_1T_FN(5)
+BF16_1T_FN(6)
+BF16_1T_FN(7)
+BF16_1T_FN(8)
+BF16_1T_FN(9)
+#undef BF16_1T_FN
+#undef BF16_1T_BODY
+#endif
+
+void janas_bf16_dot4x2(const uint16_t *w, size_t row, const float *x,
+                       uint32_t n, float out[8])
+{
+#if defined(__x86_64__)
+    if (janas_bf16_lanes()) {
+        if (row * sizeof(uint16_t) < SHORT_ROW_AHEAD)
+            dot4x2_ahead_avx2(w, row, x, n, out);
+        else
+            dot4x2_avx2(w, row, x, n, out);
+        return;
+    }
+#endif
+    for (int t = 0; t < 2; t++)
+        for (int r = 0; r < 4; r++)
+            out[t * 4 + r] =
+                janas_bf16_dot(w + (size_t)r * row, x + (size_t)t * n, n);
+}
+
+void janas_bf16_dot2x3(const uint16_t *w, size_t row, const float *x,
+                       uint32_t n, float out[6])
+{
+#if defined(__x86_64__)
+    if (janas_bf16_lanes()) {
+        if (row * sizeof(uint16_t) < SHORT_ROW_AHEAD)
+            dot2x3_ahead_avx2(w, row, x, n, out);
+        else
+            dot2x3_avx2(w, row, x, n, out);
+        return;
+    }
+#endif
+    for (int t = 0; t < 3; t++)
+        for (int r = 0; r < 2; r++)
+            out[t * 2 + r] =
+                janas_bf16_dot(w + (size_t)r * row, x + (size_t)t * n, n);
+}
+
+void janas_bf16_rows_n(const uint16_t *w, size_t row, const float *x,
+                       uint32_t cols, uint32_t nv, uint32_t rows, float *y,
+                       size_t y_stride, float scale)
+{
+    if (!nv || !rows)
+        return;
+#if defined(__x86_64__)
+    if (janas_bf16_lanes()) {
+        size_t rb = row * sizeof(uint16_t);
+        size_t pf = rb < SHORT_ROW_AHEAD ? SHORT_ROW_AHEAD : 0;
+        uint32_t j = 0;
+        while (j < nv) {
+            uint32_t T = nv - j > 9 ? 9 : nv - j;
+            const float *xg = x + (size_t)j * cols;
+            uint32_t r = 0;
+#define BF16_TAIL_1T(T)                                                        \
+    for (; r < rows; r++) {                                                    \
+        float o[T];                                                            \
+        bf16_1x##T##_pf(w + (size_t)r * row, xg, cols, o, pf);                 \
+        for (uint32_t t = 0; t < T; t++) {                                     \
+            float v = o[t];                                                    \
+            y[(size_t)(j + t) * y_stride + r] =                                \
+                scale == 1.0f ? v : v * scale;                                 \
+        }                                                                      \
+    }
+            switch (T) {
+            case 1:
+                for (; r + 4 <= rows; r += 4) {
+                    float o[4];
+                    if (pf)
+                        dot4r_ahead_avx2(w + (size_t)r * row, row, xg, cols, o);
+                    else
+                        dot4r_avx2(w + (size_t)r * row, row, xg, cols, o);
+                    for (uint32_t k = 0; k < 4; k++) {
+                        float v = o[k];
+                        y[(size_t)j * y_stride + r + k] =
+                            scale == 1.0f ? v : v * scale;
+                    }
+                }
+                for (; r < rows; r++) {
+                    float v = janas_bf16_dot(w + (size_t)r * row, xg, cols);
+                    y[(size_t)j * y_stride + r] = scale == 1.0f ? v : v * scale;
+                }
+                break;
+            case 2:
+                for (; r + 4 <= rows; r += 4) {
+                    float o[8];
+                    if (pf)
+                        dot4x2_ahead_avx2(w + (size_t)r * row, row, xg, cols,
+                                          o);
+                    else
+                        dot4x2_avx2(w + (size_t)r * row, row, xg, cols, o);
+                    for (uint32_t t = 0; t < 2; t++)
+                        for (uint32_t k = 0; k < 4; k++) {
+                            float v = o[t * 4 + k];
+                            y[(size_t)(j + t) * y_stride + r + k] =
+                                scale == 1.0f ? v : v * scale;
+                        }
+                }
+                BF16_TAIL_1T(2)
+                break;
+            case 3:
+                for (; r + 2 <= rows; r += 2) {
+                    float o[6];
+                    if (pf)
+                        dot2x3_ahead_avx2(w + (size_t)r * row, row, xg, cols,
+                                          o);
+                    else
+                        dot2x3_avx2(w + (size_t)r * row, row, xg, cols, o);
+                    for (uint32_t t = 0; t < 3; t++)
+                        for (uint32_t k = 0; k < 2; k++) {
+                            float v = o[t * 2 + k];
+                            y[(size_t)(j + t) * y_stride + r + k] =
+                                scale == 1.0f ? v : v * scale;
+                        }
+                }
+                BF16_TAIL_1T(3)
+                break;
+            case 4:
+                for (; r + 2 <= rows; r += 2) {
+                    float o[8];
+                    dot2x4_pf_avx2(w + (size_t)r * row, row, xg, cols, o, pf);
+                    for (uint32_t t = 0; t < 4; t++)
+                        for (uint32_t k = 0; k < 2; k++) {
+                            float v = o[t * 2 + k];
+                            y[(size_t)(j + t) * y_stride + r + k] =
+                                scale == 1.0f ? v : v * scale;
+                        }
+                }
+                BF16_TAIL_1T(4)
+                break;
+            case 5:
+                BF16_TAIL_1T(5)
+                break;
+            case 6:
+                BF16_TAIL_1T(6)
+                break;
+            case 7:
+                BF16_TAIL_1T(7)
+                break;
+            case 8:
+                BF16_TAIL_1T(8)
+                break;
+            default:
+                BF16_TAIL_1T(9)
+                break;
+            }
+#undef BF16_TAIL_1T
+            j += T;
+        }
+        return;
+    }
+#endif
+    for (uint32_t t = 0; t < nv; t++)
+        for (uint32_t r = 0; r < rows; r++) {
+            float v = janas_bf16_dot(w + (size_t)r * row,
+                                     x + (size_t)t * cols, cols);
+            y[(size_t)t * y_stride + r] = scale == 1.0f ? v : v * scale;
+        }
+}
+
+/* one row of Q8_0 weights against a group of up to seven tokens */
+#if defined(__x86_64__)
+#define Q8W_1N_BODY(N, NAME)                                                   \
+    __attribute__((target("avx2,fma,f16c"), always_inline)) static inline void \
+        NAME(const uint8_t *w, const float *x, uint32_t n, float *out,         \
+             size_t pf)                                                        \
+    {                                                                          \
+        __m256 acc[N], bs[N];                                                  \
+        _Pragma("GCC unroll 7") for (int t = 0; t < N; t++) acc[t] =          \
+            _mm256_setzero_ps();                                               \
+        for (uint32_t b = 0; b < n / 32; b++) {                                \
+            if (pf && (b & 1) == 0)                                            \
+                _mm_prefetch(                                                  \
+                    (const char *)(w + (size_t)b * Q8W_BLOCK) + pf,            \
+                    _MM_HINT_T0);                                              \
+            uint16_t h;                                                        \
+            memcpy(&h, w + (size_t)b * Q8W_BLOCK, 2);                          \
+            __m256 d = _mm256_set1_ps(_cvtsh_ss(h));                           \
+            _Pragma("GCC unroll 7") for (int t = 0; t < N; t++) bs[t] =       \
+                _mm256_setzero_ps();                                           \
+            for (int g = 0; g < 4; g++) {                                      \
+                __m128i q8 = _mm_loadl_epi64((const __m128i *)(const void *)(  \
+                    w + (size_t)b * Q8W_BLOCK + 2 + 8 * g));                   \
+                __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));      \
+                _Pragma("GCC unroll 7") for (int t = 0; t < N; t++) bs[t] =   \
+                    _mm256_fmadd_ps(                                           \
+                        qf,                                                    \
+                        _mm256_loadu_ps(x + (size_t)t * n + 32 * b + 8 * g),   \
+                        bs[t]);                                                \
+            }                                                                  \
+            _Pragma("GCC unroll 7") for (int t = 0; t < N; t++) acc[t] =      \
+                _mm256_fmadd_ps(bs[t], d, acc[t]);                             \
+        }                                                                      \
+        _Pragma("GCC unroll 7") for (int t = 0; t < N; t++) out[t] =          \
+            hsum_avx2(acc[t]);                                                 \
+    }
+
+#define Q8W_1N_FN(N)                                                           \
+    Q8W_1N_BODY(N, q8w_row1x##N##_body)                                        \
+    __attribute__((target("avx2,fma,f16c"))) static void q8w_row1x##N(         \
+        const uint8_t *w, const float *x, uint32_t n, float *out, size_t pf)   \
+    {                                                                          \
+        q8w_row1x##N##_body(w, x, n, out, pf);                                 \
+    }
+
+Q8W_1N_FN(2)
+Q8W_1N_FN(3)
+Q8W_1N_FN(4)
+Q8W_1N_FN(5)
+Q8W_1N_FN(6)
+Q8W_1N_FN(7)
+#undef Q8W_1N_FN
+#undef Q8W_1N_BODY
+#endif
+
+void janas_q8w_rows_n(const uint8_t *w, size_t row_bytes, const float *x,
+                      uint32_t cols, uint32_t nv, uint32_t rows, float *y,
+                      size_t y_stride, float scale)
+{
+    if (!nv || !rows)
+        return;
+#if defined(__x86_64__)
+    if (q8w_lanes()) {
+        size_t pf = row_bytes < SHORT_ROW_AHEAD ? SHORT_ROW_AHEAD : 0;
+        for (uint32_t r = 0; r < rows; r++) {
+            const uint8_t *rw = w + (size_t)r * row_bytes;
+            uint32_t j = 0;
+            while (j < nv) {
+                uint32_t rem = nv - j, g;
+                if (rem <= 7)
+                    g = rem;
+                else if (rem <= 9)
+                    g = 4;
+                else
+                    g = 7;
+                const float *xg = x + (size_t)j * cols;
+                float o[7];
+                switch (g) {
+                case 1:
+                    q8w_1x1(rw, xg, cols, o);
+                    break;
+                case 2:
+                    q8w_row1x2(rw, xg, cols, o, pf);
+                    break;
+                case 3:
+                    q8w_row1x3(rw, xg, cols, o, pf);
+                    break;
+                case 4:
+                    q8w_row1x4(rw, xg, cols, o, pf);
+                    break;
+                case 5:
+                    q8w_row1x5(rw, xg, cols, o, pf);
+                    break;
+                case 6:
+                    q8w_row1x6(rw, xg, cols, o, pf);
+                    break;
+                default:
+                    q8w_row1x7(rw, xg, cols, o, pf);
+                    break;
+                }
+                for (uint32_t t = 0; t < g; t++) {
+                    float v = o[t];
+                    y[(size_t)(j + t) * y_stride + r] =
+                        scale == 1.0f ? v : v * scale;
+                }
+                j += g;
+            }
+        }
+        return;
+    }
+#endif
+    for (uint32_t t = 0; t < nv; t++)
+        for (uint32_t r = 0; r < rows; r++) {
+            float v = q8w_dot_ref(w + (size_t)r * row_bytes,
+                                  x + (size_t)t * cols, cols);
+            y[(size_t)t * y_stride + r] = scale == 1.0f ? v : v * scale;
+        }
+}

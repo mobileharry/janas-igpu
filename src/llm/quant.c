@@ -865,9 +865,46 @@ float janas_q8_0_dot_ref(const struct janas_block_q8_0 *w,
 const int8_t janas_iq4_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                      1,    13,   25,  38,  53,  69,  89,  113};
 
+#if defined(__x86_64__)
+/* the same values and multiply on 32 weights at a time: the table through
+   a byte shuffle, exact fp16 conversion, no fused multiply-add */
+__attribute__((target("avx2"))) static void
+iq4nl_dequantize_avx2(const struct janas_block_iq4nl *x, float *y, size_t nb)
+{
+    const __m128i tbl = _mm_loadu_si128((const __m128i *)janas_iq4_values);
+    const __m128i m4 = _mm_set1_epi8(15);
+    for (size_t b = 0; b < nb; b++, y += 32) {
+        __m256 dv = _mm256_set1_ps(janas_fp16_to_fp32(x[b].d));
+        __m128i q = _mm_loadu_si128((const __m128i *)x[b].qs);
+        __m128i lo = _mm_shuffle_epi8(tbl, _mm_and_si128(q, m4));
+        __m128i hi =
+            _mm_shuffle_epi8(tbl, _mm_and_si128(_mm_srli_epi16(q, 4), m4));
+        _mm256_storeu_ps(
+            y, _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo))));
+        _mm256_storeu_ps(
+            y + 8,
+            _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+                                  _mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8)))));
+        _mm256_storeu_ps(
+            y + 16,
+            _mm256_mul_ps(dv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi))));
+        _mm256_storeu_ps(
+            y + 24,
+            _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+                                  _mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8)))));
+    }
+}
+#endif
+
 void janas_iq4nl_dequantize(const struct janas_block_iq4nl *x, float *y,
                             size_t n)
 {
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx2")) {
+        iq4nl_dequantize_avx2(x, y, n / 32);
+        return;
+    }
+#endif
     for (size_t b = 0; b < n / 32; b++, y += 32) {
         float d = janas_fp16_to_fp32(x[b].d);
         for (int l = 0; l < 16; l++) {
@@ -3116,6 +3153,18 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
         w = (const char *)w + r8 * row_bytes;
         y += r8;
         rows -= r8;
+        if (rows && type == JANAS_Q6_K && use_avx2_fma &&
+            __builtin_cpu_supports("f16c")) {
+            (KPICK(q6k_multi_rows))(w, row_bytes, x, x_stride, nv, nb, rows, y,
+                                    y_stride);
+            return;
+        }
+    }
+    if (type == JANAS_Q8_0 && use_avx2_fma &&
+        __builtin_cpu_supports("f16c")) {
+        (KPICK(q8_0_multi_rows))(w, row_bytes, x, x_stride, nv, nb, rows, y,
+                                 y_stride);
+        return;
     }
 #endif
     if (type == JANAS_PTQ1_P) {

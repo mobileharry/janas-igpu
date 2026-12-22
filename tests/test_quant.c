@@ -1918,20 +1918,21 @@ static float q8w_ref(const unsigned char *w, const float *x, uint32_t n)
 
 static void test_q8w(void)
 {
-    enum { N = 320, ROW = N / 32 * 34 };
-    unsigned char *w = malloc(4 * ROW);
-    float *x = malloc(4 * N * sizeof(float));
-    for (int rep = 0; rep < 20; rep++) {
-        for (int i = 0; i < 4 * ROW; i++)
+    enum { N = 320, ROW = N / 32 * 34, ROWS = 7, NV = 17 };
+    unsigned char *w = malloc(ROWS * ROW);
+    float *x = malloc(NV * N * sizeof(float));
+    float *y = malloc(NV * ROWS * sizeof(float));
+    for (int rep = 0; rep < 8; rep++) {
+        for (int i = 0; i < ROWS * ROW; i++)
             w[i] = (unsigned char)rnd();
-        for (int b = 0; b < 4 * N / 32; b++) {
+        for (int b = 0; b < ROWS * N / 32; b++) {
             float d = rndf(0.0001f, 0.05f);
             uint16_t h = janas_fp32_to_fp16(d);
             if (b % 7 == 3)
                 h = (uint16_t)(rnd() & 0x83ff); /* subnormal or zero */
             memcpy(w + b * 34, &h, 2);
         }
-        for (int i = 0; i < 4 * N; i++)
+        for (int i = 0; i < NV * N; i++)
             x[i] = rndf(-2.0f, 2.0f);
         float o[4], e;
         const float *xs[4] = {x, x + N, x + 2 * N, x + 3 * N};
@@ -1949,9 +1950,24 @@ static void test_q8w(void)
             float one = janas_q8w_dot(w + r * ROW, x, N);
             CHECK(!memcmp(&one, &e, 4), "q8w dot row %d: %g != %g", r, one, e);
         }
+        for (int nv = 1; nv <= NV; nv++) {
+            float scale = rep % 2 ? 0.75f : 1.0f;
+            janas_q8w_rows_n(w, ROW, x, N, (uint32_t)nv, ROWS, y, ROWS,
+                             scale);
+            for (int t = 0; t < nv; t++)
+                for (int r = 0; r < ROWS; r++) {
+                    e = q8w_ref(w + (size_t)r * ROW, x + (size_t)t * N, N) *
+                        scale;
+                    float got = y[t * ROWS + r];
+                    CHECK(!memcmp(&got, &e, 4),
+                          "q8w rows nv %d token %d row %d: %g != %g", nv, t,
+                          r, got, e);
+                }
+        }
     }
     free(w);
     free(x);
+    free(y);
 }
 
 /* bf16 rows on one vector four at a time (bf16.h) against one at a time,
@@ -1959,21 +1975,55 @@ static void test_q8w(void)
    rule, ties, infinities and NaNs among the values */
 static void test_bf16_rows(void)
 {
-    enum { N = 333, ROW = 340 };
-    uint16_t *w = malloc(4 * ROW * sizeof(uint16_t));
-    float *x = malloc(ROW * sizeof(float));
-    for (int rep = 0; rep < 20; rep++) {
-        for (int i = 0; i < 4 * ROW; i++)
+    enum { N = 333, ROW = 340, ROWS = 9, NV = 17 };
+    uint16_t *w = malloc(ROWS * ROW * sizeof(uint16_t));
+    float *x = malloc(NV * ROW * sizeof(float));
+    float *y = malloc(NV * ROWS * sizeof(float));
+    for (int rep = 0; rep < 6; rep++) {
+        for (int i = 0; i < ROWS * ROW; i++)
             w[i] = (uint16_t)(janas_f2u(rndf(-0.1f, 0.1f)) >> 16);
-        for (int i = 0; i < ROW; i++)
+        for (int i = 0; i < NV * ROW; i++)
             x[i] = rndf(-2.0f, 2.0f);
-        uint32_t n = rep % 2 ? N : 320;
+        uint32_t n = rep % 3 == 2 ? 7 : rep % 2 ? N : 320;
         float o[4];
         janas_bf16_dot4r(w, ROW, x, n, o);
         for (int r = 0; r < 4; r++) {
             float e = janas_bf16_dot(w + r * ROW, x, n);
             CHECK(!memcmp(&o[r], &e, 4), "bf16 dot4r row %d n %u: %g != %g", r,
                   n, o[r], e);
+        }
+        float o42[8], o23[6];
+        janas_bf16_dot4x2(w, ROW, x, n, o42);
+        for (int t = 0; t < 2; t++)
+            for (int r = 0; r < 4; r++) {
+                float e = janas_bf16_dot(w + r * ROW, x + t * n, n);
+                CHECK(!memcmp(&o42[t * 4 + r], &e, 4),
+                      "bf16 dot4x2 row %d token %d n %u: %g != %g", r, t, n,
+                      o42[t * 4 + r], e);
+            }
+        janas_bf16_dot2x3(w, ROW, x, n, o23);
+        for (int t = 0; t < 3; t++)
+            for (int r = 0; r < 2; r++) {
+                float e = janas_bf16_dot(w + r * ROW, x + t * n, n);
+                CHECK(!memcmp(&o23[t * 2 + r], &e, 4),
+                      "bf16 dot2x3 row %d token %d n %u: %g != %g", r, t, n,
+                      o23[t * 2 + r], e);
+            }
+        for (int nv = 1; nv <= NV; nv++) {
+            float scale = rep % 2 ? 0.75f : 1.0f;
+            janas_bf16_rows_n(w, ROW, x, n, (uint32_t)nv, ROWS, y, ROWS,
+                              scale);
+            for (int t = 0; t < nv; t++)
+                for (int r = 0; r < ROWS; r++) {
+                    float e =
+                        janas_bf16_dot(w + (size_t)r * ROW,
+                                       x + (size_t)t * n, n) *
+                        scale;
+                    float got = y[t * ROWS + r];
+                    CHECK(!memcmp(&got, &e, 4),
+                          "bf16 rows nv %d token %d row %d n %u: %g != %g", nv,
+                          t, r, n, got, e);
+                }
         }
     }
     enum { M = 4099 };
@@ -1998,6 +2048,7 @@ static void test_bf16_rows(void)
     }
     free(w);
     free(x);
+    free(y);
     free(a);
     free(b);
 }
@@ -2142,6 +2193,23 @@ static void test_dequantize(void)
         janas_dequantize(type, (const void *)w, b, N);
         CHECK(memcmp(a, b, N * sizeof(float)) == 0,
               "type %d: janas_dequantize differs from its own unpacker", type);
+        if (type == JANAS_IQ4_NL) {
+            const struct janas_block_iq4nl *q =
+                (const struct janas_block_iq4nl *)w;
+            for (int i = 0; i < NB; i++) {
+                float d = janas_fp16_to_fp32(q[i].d);
+                for (int l = 0; l < 16; l++) {
+                    float e0 = d * (float)janas_iq4_values[q[i].qs[l] & 15];
+                    float e1 = d * (float)janas_iq4_values[q[i].qs[l] >> 4];
+                    CHECK(!memcmp(&b[32 * i + l], &e0, 4),
+                          "iq4nl dequantize low %d/%d: %g vs %g", i, l,
+                          b[32 * i + l], e0);
+                    CHECK(!memcmp(&b[32 * i + l + 16], &e1, 4),
+                          "iq4nl dequantize high %d/%d: %g vs %g", i, l,
+                          b[32 * i + l + 16], e1);
+                }
+            }
+        }
         /* the stride a row of a table is read with, as embed() computes it,
            has to be the one the unpacker walks: the second half of this
            buffer read as a row of its own must give the same numbers */

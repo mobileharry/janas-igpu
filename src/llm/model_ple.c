@@ -93,39 +93,13 @@ static void bf16_worker(void *arg, int tid, int n_threads)
 {
     (void)tid;
     struct bf16_job *b = arg;
-    int v = janas_bf16_lanes();
-    uint32_t n4 = v ? b->n / 4 * 4 : 0;
     for (;;) {
         uint32_t r1, r0 = claim_rows(&b->next, b->rows, n_threads, &r1);
         if (r0 >= b->rows)
             break;
-        for (uint32_t r = r0; r < r1; r++) {
-            const uint16_t *w = b->w + (size_t)r * b->cols;
-            for (uint32_t j = 0; j < n4; j += 4) {
-                const float *x[4];
-                float o[4];
-                for (int t = 0; t < 4; t++)
-                    x[t] = b->x + (size_t)(j + t) * b->cols;
-                janas_bf16_dot4(w, x, b->cols, o);
-                for (int t = 0; t < 4; t++)
-                    b->y[(size_t)(j + t) * b->rows + r] = o[t] * b->scale;
-            }
-        }
-        for (uint32_t j = n4; j < b->n; j++) {
-            const float *x = b->x + (size_t)j * b->cols;
-            float *y = b->y + (size_t)j * b->rows;
-            uint32_t r = r0;
-            for (; v && r + 4 <= r1; r += 4) {
-                float o[4];
-                janas_bf16_dot4r(b->w + (size_t)r * b->cols, b->cols, x,
-                                 b->cols, o);
-                for (int k = 0; k < 4; k++)
-                    y[r + k] = o[k] * b->scale;
-            }
-            for (; r < r1; r++)
-                y[r] = janas_bf16_dot(b->w + (size_t)r * b->cols, x, b->cols) *
-                       b->scale;
-        }
+        janas_bf16_rows_n(b->w + (size_t)r0 * b->cols, b->cols, b->x,
+                          b->cols, b->n, r1 - r0, b->y + r0, b->rows,
+                          b->scale);
     }
 }
 
@@ -180,39 +154,13 @@ static void q8w_worker(void *arg, int tid, int n_threads)
     (void)tid;
     struct bf16_job *b = arg;
     size_t rb = (size_t)b->cols / 32 * 34;
-    uint32_t n4 = b->n / 4 * 4;
     for (;;) {
         uint32_t r1, r0 = claim_rows(&b->next, b->rows, n_threads, &r1);
         if (r0 >= b->rows)
             break;
-        for (uint32_t r = r0; r < r1; r++) {
-            const uint8_t *w = (const uint8_t *)b->w + r * rb;
-            for (uint32_t j = 0; j < n4; j += 4) {
-                const float *x[4];
-                float o[4];
-                for (int t = 0; t < 4; t++)
-                    x[t] = b->x + (size_t)(j + t) * b->cols;
-                janas_q8w_dot4(w, x, b->cols, o);
-                for (int t = 0; t < 4; t++)
-                    b->y[(size_t)(j + t) * b->rows + r] = o[t] * b->scale;
-            }
-        }
-        for (uint32_t j = n4; j < b->n; j++) {
-            const float *x = b->x + (size_t)j * b->cols;
-            float *y = b->y + (size_t)j * b->rows;
-            uint32_t r = r0;
-            for (; r + 4 <= r1; r += 4) {
-                float o[4];
-                janas_q8w_dot4r((const uint8_t *)b->w + r * rb, rb, x, b->cols,
-                                o);
-                for (int k = 0; k < 4; k++)
-                    y[r + k] = o[k] * b->scale;
-            }
-            for (; r < r1; r++)
-                y[r] =
-                    janas_q8w_dot((const uint8_t *)b->w + r * rb, x, b->cols) *
-                    b->scale;
-        }
+        janas_q8w_rows_n((const uint8_t *)b->w + (size_t)r0 * rb, rb, b->x,
+                         b->cols, b->n, r1 - r0, b->y + r0, b->rows,
+                         b->scale);
     }
 }
 

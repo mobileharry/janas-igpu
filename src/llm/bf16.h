@@ -28,6 +28,28 @@ void janas_bf16_dot4(const uint16_t *w, const float *const x[4], uint32_t n,
 void janas_bf16_dot4r(const uint16_t *w, size_t row, const float *x, uint32_t n,
                       float out[4]);
 
+/* four rows against two vectors and two rows against three vectors: the
+   two or three vectors share one pass over the weights; out[t * rows + r]
+   the bits of janas_bf16_dot(w + r * row, x + t * n, n). */
+void janas_bf16_dot4x2(const uint16_t *w, size_t row, const float *x,
+                       uint32_t n, float out[8]);
+void janas_bf16_dot2x3(const uint16_t *w, size_t row, const float *x,
+                       uint32_t n, float out[6]);
+
+/* rows x nv tokens: y[t * y_stride + r] = scale * dot(w + r * row,
+   x + t * cols, cols) for r in 0..rows - 1, t in 0..nv - 1. The weights of
+   a row are read once for a group of up to nine tokens; each result is the
+   bits of janas_bf16_dot. */
+void janas_bf16_rows_n(const uint16_t *w, size_t row, const float *x,
+                       uint32_t cols, uint32_t nv, uint32_t rows, float *y,
+                       size_t y_stride, float scale);
+
+/* the same for Q8_0 weights (janas_q8w_dot): row_bytes a row, x nv rows of
+   cols floats; each result the bits of janas_q8w_dot. */
+void janas_q8w_rows_n(const uint8_t *w, size_t row_bytes, const float *x,
+                      uint32_t cols, uint32_t nv, uint32_t rows, float *y,
+                      size_t y_stride, float scale);
+
 /* xb[i] = x[i] rounded to bf16 as ggml does (to nearest, ties to even, a
    NaN kept), kept as a float; xb may be x */
 void janas_round_bf16_n(const float *x, float *xb, size_t n);

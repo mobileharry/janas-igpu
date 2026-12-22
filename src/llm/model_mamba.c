@@ -44,6 +44,43 @@ static inline float softplus(float x)
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
+#if defined(__x86_64__)
+/* eight channels at once: multiply then add as the scalar's (no fused
+   multiply-add), the bias and expf one channel at a time, so the same bits */
+__attribute__((target("avx2"))) static void
+mb_conv8_avx2(struct janas_llm_model *m, const float *wt, const float *bias,
+              float *src, float *dst, uint32_t c0, uint32_t n, uint32_t cc,
+              uint32_t dc, uint32_t rp)
+{
+    __m256 win[MAX_CONV], w[MAX_CONV];
+    for (uint32_t i = 0; i < dc; i++)
+        w[i] = _mm256_loadu_ps(wt + (size_t)i * cc + c0);
+    for (uint32_t i = 0; i + 1 < dc; i++)
+        win[i] = _mm256_loadu_ps(src + (size_t)i * cc + c0);
+    __m256 bv = _mm256_loadu_ps(bias + c0);
+    for (uint32_t t = 0; t < rp + n; t++) {
+        if (t == rp && rp > 0)
+            for (uint32_t i = 0; i + 1 < dc; i++)
+                _mm256_storeu_ps(src + (size_t)i * cc + c0, win[i]);
+        win[dc - 1] = _mm256_loadu_ps(m->mixed + (size_t)t * cc + c0);
+        __m256 s = _mm256_setzero_ps();
+        for (uint32_t i = 0; i < dc; i++)
+            s = _mm256_add_ps(s, _mm256_mul_ps(win[i], w[i]));
+        s = _mm256_add_ps(s, bv);
+        float sa[8], o[8];
+        _mm256_storeu_ps(sa, s);
+        for (int l = 0; l < 8; l++)
+            o[l] = sa[l] / (1.0f + expf(-sa[l]));
+        _mm256_storeu_ps(m->conv_out + (size_t)t * cc + c0,
+                         _mm256_loadu_ps(o));
+        for (uint32_t i = 0; i + 1 < dc; i++)
+            win[i] = win[i + 1];
+    }
+    for (uint32_t i = 0; i + 1 < dc; i++)
+        _mm256_storeu_ps(dst + (size_t)i * cc + c0, win[i]);
+}
+#endif
+
 /* 1. The conv over xBC, item = 8 channels across all the rows (the
       replayed ones, then the call's), as DeltaNet's: the base buffer moves
       past the replayed rows, the call's state goes to the other. */
@@ -60,7 +97,13 @@ static void conv_worker(void *arg, int tid, int n_threads)
                  (size_t)a->ly->slot * (dc - 1) * cc;
     const float *wt = a->ly->conv_t, *bias = a->ly->conv_b;
     for (uint32_t c0 = (uint32_t)tid * 8; c0 < cc;
-         c0 += (uint32_t)n_threads * 8)
+         c0 += (uint32_t)n_threads * 8) {
+#if defined(__x86_64__)
+        if (m->avx2 && c0 + 8 <= cc) {
+            mb_conv8_avx2(m, wt, bias, src, dst, c0, a->n, cc, dc, rp);
+            continue;
+        }
+#endif
         for (uint32_t c = c0; c < c0 + 8 && c < cc; c++) {
             float win[MAX_CONV];
             for (uint32_t i = 0; i + 1 < dc; i++)
@@ -81,6 +124,7 @@ static void conv_worker(void *arg, int tid, int n_threads)
             for (uint32_t i = 0; i + 1 < dc; i++)
                 dst[(size_t)i * cc + c] = win[i];
         }
+    }
 }
 
 /* 2. The scan, item = a head: its state rows stay in one core's cache for
@@ -198,6 +242,37 @@ static void mamba_core(struct janas_llm_model *m, const struct layer *ly,
     m->phase[JANAS_PH_SSM] += now() - tb;
 }
 
+struct mb_q_job {
+    struct janas_llm_model *m;
+    uint32_t n;
+    size_t di, nbi;
+};
+
+static void mb_q_worker(void *arg, int tid, int n_threads)
+{
+    struct mb_q_job *q = arg;
+    for (uint32_t j = (uint32_t)tid; j < q->n; j += (uint32_t)n_threads)
+        janas_q8k_quantize(q->m->att + (size_t)j * q->di,
+                           q->m->attq + j * q->nbi, q->di);
+}
+
+#if defined(__x86_64__)
+/* x[i] += y[i] * s, the scalar's multiply and add in the same order */
+__attribute__((target("avx2"))) static void
+add_scaled_avx2(float *x, const float *y, float s, size_t n)
+{
+    __m256 sv = _mm256_set1_ps(s);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(x + i,
+                         _mm256_add_ps(_mm256_loadu_ps(x + i),
+                                       _mm256_mul_ps(_mm256_loadu_ps(y + i),
+                                                     sv)));
+    for (; i < n; i++)
+        x[i] += y[i] * s;
+}
+#endif
+
 void janas_m_mamba_layer(struct janas_llm_model *m, const struct layer *ly,
                          uint32_t n)
 {
@@ -235,8 +310,13 @@ void janas_m_mamba_layer(struct janas_llm_model *m, const struct layer *ly,
         m->cur = cur;
     }
     double tc = now();
-    for (uint32_t j = 0; j < n; j++)
-        janas_q8k_quantize(m->att + (size_t)j * di, m->attq + j * nbi, di);
+    {
+        struct mb_q_job qj = {.m = m, .n = n, .di = di, .nbi = nbi};
+        if (n >= 2 && m->compute)
+            janas_pool_run(m->compute, mb_q_worker, &qj);
+        else
+            mb_q_worker(&qj, 0, 1);
+    }
     struct janas_matvec_task to = {.type = (int)ly->ssm_out->type,
                                    .w = data(m, ly->ssm_out),
                                    .x = m->attq,
@@ -246,8 +326,13 @@ void janas_m_mamba_layer(struct janas_llm_model *m, const struct layer *ly,
                                    .n_vec = n};
     janas_m_products(m, janas_m_gpu(m, 0), &to, 1);
     float os = ly->out_scale2;
-    for (size_t i = 0; i < (size_t)n * dm; i++)
-        m->x[i] += m->xn[i] * os;
+#if defined(__x86_64__)
+    if (m->avx2)
+        add_scaled_avx2(m->x, m->xn, os, (size_t)n * dm);
+    else
+#endif
+        for (size_t i = 0; i < (size_t)n * dm; i++)
+            m->x[i] += m->xn[i] * os;
     trace_row(m, "residual", m->x + (size_t)(n - 1) * dm, dm);
     m->phase[JANAS_PH_WO] += now() - tc;
 }

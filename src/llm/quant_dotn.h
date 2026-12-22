@@ -810,6 +810,74 @@ K_MULTI_ROWS(q4k, struct janas_block_q4k)
 K_MULTI_ROWS(q5k, struct janas_block_q5k)
 #undef K_MULTI_ROWS
 
+/* Q8_0 and Q6_K rows against a group of n vectors: the switch over n is
+   made once for all the rows, so a row pays no type or count dispatch;
+   each row the kernel's own operations, so the same bits. */
+#define DOTN_MR_N(name, T, N)                                                  \
+    static DOTN_TARGET void DOTN(name##_mr_##N)(                               \
+        const void *w, size_t row_bytes, const struct janas_block_q8k *x,      \
+        size_t xs, size_t nb, size_t rows, float *y, size_t ys)                \
+    {                                                                          \
+        for (size_t r = 0; r < rows; r++) {                                    \
+            float o[8];                                                        \
+            DOTN(name##_dotn_body)(                                            \
+                (const T *)((const char *)w + r * row_bytes), x, xs, nb, o,    \
+                N);                                                            \
+            for (int i = 0; i < N; i++)                                        \
+                y[r + (size_t)i * ys] = o[i];                                  \
+        }                                                                      \
+    }
+
+#define DOTN_MR_ALL(name, T)                                                   \
+    DOTN_MR_N(name, T, 1)                                                      \
+    DOTN_MR_N(name, T, 2)                                                      \
+    DOTN_MR_N(name, T, 3)                                                      \
+    DOTN_MR_N(name, T, 4)                                                      \
+    DOTN_MR_N(name, T, 5)                                                      \
+    DOTN_MR_N(name, T, 6)                                                      \
+    DOTN_MR_N(name, T, 7)                                                      \
+    DOTN_MR_N(name, T, 8)                                                      \
+    static DOTN_TARGET void DOTN(name##_multi_rows)(                           \
+        const void *w, size_t row_bytes, const struct janas_block_q8k *x,      \
+        size_t xs, size_t nv, size_t nb, size_t rows, float *y, size_t ys)     \
+    {                                                                          \
+        for (size_t v0 = 0; v0 < nv; v0 += 8) {                                \
+            int n = nv - v0 < 8 ? (int)(nv - v0) : 8;                          \
+            const struct janas_block_q8k *xv = x + v0 * xs;                    \
+            float *yv = y + v0 * ys;                                           \
+            switch (n) {                                                       \
+            case 8:                                                            \
+                DOTN(name##_mr_8)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 7:                                                            \
+                DOTN(name##_mr_7)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 6:                                                            \
+                DOTN(name##_mr_6)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 5:                                                            \
+                DOTN(name##_mr_5)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 4:                                                            \
+                DOTN(name##_mr_4)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 3:                                                            \
+                DOTN(name##_mr_3)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            case 2:                                                            \
+                DOTN(name##_mr_2)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            default:                                                           \
+                DOTN(name##_mr_1)(w, row_bytes, xv, xs, nb, rows, yv, ys);     \
+                break;                                                         \
+            }                                                                  \
+        }                                                                      \
+    }
+DOTN_MR_ALL(q8_0, struct janas_block_q8_0)
+DOTN_MR_ALL(q6k, struct janas_block_q6k)
+#undef DOTN_MR_ALL
+#undef DOTN_MR_N
+
 /*
  * Q4_K as a product of tiles, for a prompt's blocks: eight rows by T
  * tokens. The products above hold a row's 32-weight piece in one register

@@ -8,9 +8,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "llm/deltanet.h"
+#include "llm/quant.h"
 
 static int failures;
 
@@ -162,10 +164,51 @@ static void run_h(size_t dim, int steps)
     free(o);
 }
 
+/* a batch of rows and the same rows a call each: the kernels' pair-row path
+   gives the same bits as one row at a time, odd row counts included */
+static void check_rows(void)
+{
+    enum { DIM = 128, ROWS = 7 };
+    uint16_t *M = malloc(DIM * ROWS * sizeof(uint16_t));
+    uint16_t *M2 = malloc(DIM * ROWS * sizeof(uint16_t));
+    float *q = malloc(DIM * sizeof(float)), *k = malloc(DIM * sizeof(float));
+    float *v = malloc(ROWS * sizeof(float)), *o = malloc(ROWS * sizeof(float));
+    float *o2 = malloc(ROWS * sizeof(float));
+    for (int t = 0; t < 32; t++) {
+        for (size_t i = 0; i < DIM; i++) {
+            q[i] = rndf(-1, 1);
+            k[i] = rndf(-1, 1);
+        }
+        for (size_t j = 0; j < ROWS; j++)
+            v[j] = rndf(-2, 2);
+        for (size_t i = 0; i < (size_t)DIM * ROWS; i++)
+            M[i] = janas_fp32_to_fp16(rndf(-1.0f, 1.0f));
+        memcpy(M2, M, (size_t)DIM * ROWS * sizeof(uint16_t));
+        float decay = expf(rndf(-0.5f, 0.0f)), beta = rndf(0.05f, 0.95f),
+              scale = 0.08f;
+        janas_gdn_step_h(M, q, k, v, decay, beta, scale, o, DIM, ROWS);
+        for (size_t j = 0; j < ROWS; j++)
+            janas_gdn_step_h(M2 + j * DIM, q, k, v + j, decay, beta, scale,
+                             o2 + j, DIM, 1);
+        CHECK(!memcmp(M, M2, (size_t)DIM * ROWS * sizeof(uint16_t)),
+              "half-state rows %d: state differs", t);
+        CHECK(!memcmp(o, o2, ROWS * sizeof(float)),
+              "half-state rows %d: outputs differ", t);
+    }
+    free(M);
+    free(M2);
+    free(q);
+    free(k);
+    free(v);
+    free(o);
+    free(o2);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
     alarm(600);
+    check_rows();
     size_t dims[] = {8, 24, 128};
     for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++) {
         run("ref ", janas_gdn_step_ref, dims[i], 64);

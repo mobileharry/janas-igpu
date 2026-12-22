@@ -296,6 +296,43 @@ void janas_m_rec_ba(struct janas_llm_model *m, const struct layer *ly,
     janas_pool_run(m->compute, ba_worker, &b);
 }
 
+/* the attention output quantized to Q8_K, a token a thread */
+struct rec_q_job {
+    struct janas_llm_model *m;
+    uint32_t n;
+    size_t di, nbi;
+    int two;
+};
+
+static void rec_q_worker(void *arg, int tid, int n_threads)
+{
+    struct rec_q_job *q = arg;
+    for (uint32_t j = (uint32_t)tid; j < q->n; j += (uint32_t)n_threads) {
+        if (q->two)
+            janas_q8k_quantize2(q->m->att + (size_t)j * q->di,
+                                q->m->attq + j * q->nbi,
+                                q->m->attq2 + j * q->nbi, q->di, 0);
+        else
+            janas_q8k_quantize(q->m->att + (size_t)j * q->di,
+                               q->m->attq + j * q->nbi, q->di);
+    }
+}
+
+#if defined(__x86_64__)
+/* x[i] += y[i], the scalar's add in the same order */
+__attribute__((target("avx2"))) static void add_f32_avx2(float *x,
+                                                         const float *y,
+                                                         size_t n)
+{
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(x + i, _mm256_add_ps(_mm256_loadu_ps(x + i),
+                                              _mm256_loadu_ps(y + i)));
+    for (; i < n; i++)
+        x[i] += y[i];
+}
+#endif
+
 /* Gated DeltaNet layer on the normalized block in xn / xq; added to x. */
 void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
                        uint32_t n)
@@ -470,15 +507,21 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         if (m->hd.block && !m->hd_off) /* rotated: value heads regrouped */
             janas_m_hd_quantize(m, m->att, m->d_inner, NULL, 0, m->attq, nbi,
                                 m->d_inner, n, 1, 0);
-        else if (m->precise_2pass && m->attq2)
-            for (uint32_t j = 0; j < n; j++)
-                janas_q8k_quantize2(m->att + (size_t)j * m->d_inner,
-                                    m->attq + j * nbi, m->attq2 + j * nbi,
-                                    m->d_inner, 0);
-        else
-            for (uint32_t j = 0; j < n; j++)
-                janas_q8k_quantize(m->att + (size_t)j * m->d_inner,
-                                   m->attq + j * nbi, m->d_inner);
+        else if (m->precise_2pass && m->attq2) {
+            struct rec_q_job qj = {.m = m, .n = n, .di = m->d_inner,
+                                   .nbi = nbi, .two = 1};
+            if (n >= 2 && m->compute)
+                janas_pool_run(m->compute, rec_q_worker, &qj);
+            else
+                rec_q_worker(&qj, 0, 1);
+        } else {
+            struct rec_q_job qj = {.m = m, .n = n, .di = m->d_inner,
+                                   .nbi = nbi, .two = 0};
+            if (n >= 2 && m->compute)
+                janas_pool_run(m->compute, rec_q_worker, &qj);
+            else
+                rec_q_worker(&qj, 0, 1);
+        }
         struct janas_matvec_task to = {.type = (int)ly->ssm_out->type,
                                        .w = data(m, ly->ssm_out),
                                        .x = m->attq,
@@ -497,8 +540,13 @@ void janas_m_rec_layer(struct janas_llm_model *m, const struct layer *ly,
         }
     }
     trace_row(m, "ssm_out", m->xn + (size_t)(n - 1) * dm, dm);
-    for (uint32_t i = 0; i < n * dm; i++)
-        m->x[i] += m->xn[i];
+#if defined(__x86_64__)
+    if (m->avx2)
+        add_f32_avx2(m->x, m->xn, (size_t)n * dm);
+    else
+#endif
+        for (uint32_t i = 0; i < n * dm; i++)
+            m->x[i] += m->xn[i];
     trace_row(m, "residual", m->x + (size_t)(n - 1) * dm, dm);
     m->phase[JANAS_PH_WO] += now() - tc;
 }

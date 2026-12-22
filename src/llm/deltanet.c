@@ -52,44 +52,79 @@ gdn_step_avx2(float *M, const float *q, const float *k, const float *v,
               size_t rows)
 {
     __m256 vd = _mm256_set1_ps(decay);
-    for (size_t j = 0; j < rows; j++) {
-        float *r = M + j * dim;
-        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    /* two rows side by side: the same operations and order per row, their
+       chains and the shared k/q loads overlapping */
+    for (size_t j = 0; j < rows; j += 2) {
+        size_t nr = rows - j < 2 ? rows - j : 2;
+        float *r[2] = {M + j * dim, M + (j + 1) * dim};
+        __m256 a0[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+        __m256 a1[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
         size_t i = 0;
         for (; i + 16 <= dim; i += 16) {
-            __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(r + i), vd);
-            __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(r + i + 8), vd);
-            _mm256_storeu_ps(r + i, x0);
-            _mm256_storeu_ps(r + i + 8, x1);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(k + i), a0);
-            a1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(k + i + 8), a1);
+            __m256 kv0 = _mm256_loadu_ps(k + i), kv1 = _mm256_loadu_ps(k + i + 8);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(r[rr] + i), vd);
+                __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(r[rr] + i + 8), vd);
+                _mm256_storeu_ps(r[rr] + i, x0);
+                _mm256_storeu_ps(r[rr] + i + 8, x1);
+                a0[rr] = _mm256_fmadd_ps(x0, kv0, a0[rr]);
+                a1[rr] = _mm256_fmadd_ps(x1, kv1, a1[rr]);
+            }
         }
         for (; i < dim; i += 8) {
-            __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(r + i), vd);
-            _mm256_storeu_ps(r + i, x0);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(k + i), a0);
+            __m256 kv0 = _mm256_loadu_ps(k + i);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(r[rr] + i), vd);
+                _mm256_storeu_ps(r[rr] + i, x0);
+                a0[rr] = _mm256_fmadd_ps(x0, kv0, a0[rr]);
+            }
         }
-        float d = (v[j] - hsum(_mm256_add_ps(a0, a1))) * beta;
-        __m256 vdl = _mm256_set1_ps(d);
-        a0 = _mm256_setzero_ps();
-        a1 = _mm256_setzero_ps();
+        __m256 vdl[2];
+        _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+            if (rr >= nr)
+                continue;
+            float d =
+                (v[j + rr] - hsum(_mm256_add_ps(a0[rr], a1[rr]))) * beta;
+            vdl[rr] = _mm256_set1_ps(d);
+            a0[rr] = _mm256_setzero_ps();
+            a1[rr] = _mm256_setzero_ps();
+        }
         for (i = 0; i + 16 <= dim; i += 16) {
-            __m256 x0 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i),
-                                        _mm256_loadu_ps(r + i));
-            __m256 x1 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i + 8),
-                                        _mm256_loadu_ps(r + i + 8));
-            _mm256_storeu_ps(r + i, x0);
-            _mm256_storeu_ps(r + i + 8, x1);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(q + i), a0);
-            a1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(q + i + 8), a1);
+            __m256 kv0 = _mm256_loadu_ps(k + i), kv1 = _mm256_loadu_ps(k + i + 8);
+            __m256 qv0 = _mm256_loadu_ps(q + i), qv1 = _mm256_loadu_ps(q + i + 8);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_fmadd_ps(vdl[rr], kv0,
+                                            _mm256_loadu_ps(r[rr] + i));
+                __m256 x1 = _mm256_fmadd_ps(vdl[rr], kv1,
+                                            _mm256_loadu_ps(r[rr] + i + 8));
+                _mm256_storeu_ps(r[rr] + i, x0);
+                _mm256_storeu_ps(r[rr] + i + 8, x1);
+                a0[rr] = _mm256_fmadd_ps(x0, qv0, a0[rr]);
+                a1[rr] = _mm256_fmadd_ps(x1, qv1, a1[rr]);
+            }
         }
         for (; i < dim; i += 8) {
-            __m256 x0 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i),
-                                        _mm256_loadu_ps(r + i));
-            _mm256_storeu_ps(r + i, x0);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(q + i), a0);
+            __m256 kv0 = _mm256_loadu_ps(k + i), qv0 = _mm256_loadu_ps(q + i);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_fmadd_ps(vdl[rr], kv0,
+                                            _mm256_loadu_ps(r[rr] + i));
+                _mm256_storeu_ps(r[rr] + i, x0);
+                a0[rr] = _mm256_fmadd_ps(x0, qv0, a0[rr]);
+            }
         }
-        o[j] = hsum(_mm256_add_ps(a0, a1)) * scale;
+        _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+            if (rr >= nr)
+                continue;
+            o[j + rr] = hsum(_mm256_add_ps(a0[rr], a1[rr])) * scale;
+        }
     }
 }
 #endif
@@ -123,49 +158,90 @@ gdn_step_h_avx2(uint16_t *M, const float *q, const float *k, const float *v,
                 size_t rows)
 {
     __m256 vd = _mm256_set1_ps(decay);
-    float r[256];
-    for (size_t j = 0; j < rows; j++) {
-        uint16_t *m = M + j * dim;
-        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    float r[2][256];
+    for (size_t j = 0; j < rows; j += 2) {
+        size_t nr = rows - j < 2 ? rows - j : 2;
+        uint16_t *m[2] = {M + j * dim, M + (j + 1) * dim};
+        __m256 a0[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+        __m256 a1[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
         size_t i = 0;
         for (; i + 16 <= dim; i += 16) {
-            __m256 x0 = _mm256_mul_ps(
-                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(m + i))), vd);
-            __m256 x1 = _mm256_mul_ps(
-                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(m + i + 8))),
-                vd);
-            _mm256_storeu_ps(r + i, x0);
-            _mm256_storeu_ps(r + i + 8, x1);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(k + i), a0);
-            a1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(k + i + 8), a1);
+            __m256 kv0 = _mm256_loadu_ps(k + i), kv1 = _mm256_loadu_ps(k + i + 8);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_mul_ps(
+                    _mm256_cvtph_ps(
+                        _mm_loadu_si128((const __m128i *)(m[rr] + i))),
+                    vd);
+                __m256 x1 = _mm256_mul_ps(
+                    _mm256_cvtph_ps(
+                        _mm_loadu_si128((const __m128i *)(m[rr] + i + 8))),
+                    vd);
+                _mm256_storeu_ps(r[rr] + i, x0);
+                _mm256_storeu_ps(r[rr] + i + 8, x1);
+                a0[rr] = _mm256_fmadd_ps(x0, kv0, a0[rr]);
+                a1[rr] = _mm256_fmadd_ps(x1, kv1, a1[rr]);
+            }
         }
         for (; i < dim; i += 8) {
-            __m256 x0 = _mm256_mul_ps(
-                _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(m + i))), vd);
-            _mm256_storeu_ps(r + i, x0);
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(k + i), a0);
+            __m256 kv0 = _mm256_loadu_ps(k + i);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_mul_ps(
+                    _mm256_cvtph_ps(
+                        _mm_loadu_si128((const __m128i *)(m[rr] + i))),
+                    vd);
+                _mm256_storeu_ps(r[rr] + i, x0);
+                a0[rr] = _mm256_fmadd_ps(x0, kv0, a0[rr]);
+            }
         }
-        float d = (v[j] - hsum(_mm256_add_ps(a0, a1))) * beta;
-        __m256 vdl = _mm256_set1_ps(d);
-        a0 = _mm256_setzero_ps();
-        a1 = _mm256_setzero_ps();
+        __m256 vdl[2];
+        _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+            if (rr >= nr)
+                continue;
+            float d =
+                (v[j + rr] - hsum(_mm256_add_ps(a0[rr], a1[rr]))) * beta;
+            vdl[rr] = _mm256_set1_ps(d);
+            a0[rr] = _mm256_setzero_ps();
+            a1[rr] = _mm256_setzero_ps();
+        }
         for (i = 0; i + 16 <= dim; i += 16) {
-            __m256 x0 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i),
-                                        _mm256_loadu_ps(r + i));
-            __m256 x1 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i + 8),
-                                        _mm256_loadu_ps(r + i + 8));
-            _mm_storeu_si128((__m128i *)(m + i), _mm256_cvtps_ph(x0, 0));
-            _mm_storeu_si128((__m128i *)(m + i + 8), _mm256_cvtps_ph(x1, 0));
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(q + i), a0);
-            a1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(q + i + 8), a1);
+            __m256 kv0 = _mm256_loadu_ps(k + i), kv1 = _mm256_loadu_ps(k + i + 8);
+            __m256 qv0 = _mm256_loadu_ps(q + i), qv1 = _mm256_loadu_ps(q + i + 8);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_fmadd_ps(vdl[rr], kv0,
+                                            _mm256_loadu_ps(r[rr] + i));
+                __m256 x1 = _mm256_fmadd_ps(vdl[rr], kv1,
+                                            _mm256_loadu_ps(r[rr] + i + 8));
+                _mm_storeu_si128((__m128i *)(m[rr] + i),
+                                 _mm256_cvtps_ph(x0, 0));
+                _mm_storeu_si128((__m128i *)(m[rr] + i + 8),
+                                 _mm256_cvtps_ph(x1, 0));
+                a0[rr] = _mm256_fmadd_ps(x0, qv0, a0[rr]);
+                a1[rr] = _mm256_fmadd_ps(x1, qv1, a1[rr]);
+            }
         }
         for (; i < dim; i += 8) {
-            __m256 x0 = _mm256_fmadd_ps(vdl, _mm256_loadu_ps(k + i),
-                                        _mm256_loadu_ps(r + i));
-            _mm_storeu_si128((__m128i *)(m + i), _mm256_cvtps_ph(x0, 0));
-            a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(q + i), a0);
+            __m256 kv0 = _mm256_loadu_ps(k + i), qv0 = _mm256_loadu_ps(q + i);
+            _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+                if (rr >= nr)
+                    continue;
+                __m256 x0 = _mm256_fmadd_ps(vdl[rr], kv0,
+                                            _mm256_loadu_ps(r[rr] + i));
+                _mm_storeu_si128((__m128i *)(m[rr] + i),
+                                 _mm256_cvtps_ph(x0, 0));
+                a0[rr] = _mm256_fmadd_ps(x0, qv0, a0[rr]);
+            }
         }
-        o[j] = hsum(_mm256_add_ps(a0, a1)) * scale;
+        _Pragma("GCC unroll 2") for (size_t rr = 0; rr < 2; rr++) {
+            if (rr >= nr)
+                continue;
+            o[j + rr] = hsum(_mm256_add_ps(a0[rr], a1[rr])) * scale;
+        }
     }
 }
 #endif

@@ -1565,28 +1565,30 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->ple = out_alloc(m, B * W * sizeof(float));
         m->ple_g = out_alloc(m, B * m->ple_dim * sizeof(float));
         m->ple_row = malloc(2 * W * sizeof(float));
-        m->ple_q = malloc(B * m->ple_dim / JANAS_QK * sizeof(*m->ple_q));
+        m->ple_q =
+            janas_aligned_alloc(64, B * m->ple_dim / JANAS_QK * sizeof(*m->ple_q));
         if (!m->ple || !m->ple_g || !m->ple_row || !m->ple_q) {
             snprintf(err, err_len, "out of memory");
             goto fail;
         }
     }
-    m->xq = malloc(B * dm / JANAS_QK * sizeof(*m->xq));
+    m->xq = janas_aligned_alloc(64, B * dm / JANAS_QK * sizeof(*m->xq));
     if (m->precise_2pass) {
-        m->xq2 = malloc(B * dm / JANAS_QK * sizeof(*m->xq2));
+        m->xq2 = janas_aligned_alloc(64, B * dm / JANAS_QK * sizeof(*m->xq2));
         m->gate2 = out_alloc(m, P * ff * sizeof(float));
         m->up2 = out_alloc(m, P * ff * sizeof(float));
         m->dout2 = out_alloc(m, P * dm * sizeof(float));
-        m->xg2 = malloc(P * dm / JANAS_QK * sizeof(*m->xg2));
-        m->hq2 = malloc(P * ff / JANAS_QK * sizeof(*m->hq2));
+        m->xg2 = janas_aligned_alloc(64, P * dm / JANAS_QK * sizeof(*m->xg2));
+        m->hq2 = janas_aligned_alloc(64, P * ff / JANAS_QK * sizeof(*m->hq2));
         if (!m->xq2 || !m->gate2 || !m->up2 || !m->dout2 || !m->xg2 || !m->hq2) {
             snprintf(err, err_len, "out of memory for precise two-pass buffers");
             goto fail;
         }
     }
-    m->attq = malloc(B * inner / JANAS_QK * sizeof(*m->attq));
+    m->attq = janas_aligned_alloc(64, B * inner / JANAS_QK * sizeof(*m->attq));
     if (m->precise_2pass) {
-        m->attq2 = malloc(B * inner / JANAS_QK * sizeof(*m->attq2));
+        m->attq2 =
+            janas_aligned_alloc(64, B * inner / JANAS_QK * sizeof(*m->attq2));
         m->ba2 = out_alloc(m, B * 2 * m->n_vh * sizeof(float));
         if (!m->attq2 || !m->ba2) {
             snprintf(err, err_len, "out of memory for two-pass state buffers");
@@ -1616,8 +1618,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         goto fail;
     }
     m->dout = out_alloc(m, P * dm * sizeof(float));
-    m->xg = malloc(P * dm / JANAS_QK * sizeof(*m->xg));
-    m->hq = malloc(P * ff / JANAS_QK * sizeof(*m->hq));
+    m->xg = janas_aligned_alloc(64, P * dm / JANAS_QK * sizeof(*m->xg));
+    m->hq = janas_aligned_alloc(64, P * ff / JANAS_QK * sizeof(*m->hq));
     m->hlen = malloc(P * sizeof(uint32_t));
     m->tok_first = malloc((B + 1) * sizeof(uint32_t));
     m->part_row0 = malloc((B + 1) * sizeof(uint32_t));
@@ -1921,7 +1923,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         m->hid = malloc(B * hw * dm * sizeof(float));
         m->mtp_hid = malloc(B * hw * dm * sizeof(float));
         m->cat = malloc(B * 2 * dm * sizeof(float));
-        m->catq = malloc(B * hw * 2 * dm / JANAS_QK * sizeof(*m->catq));
+        m->catq = janas_aligned_alloc(
+        64, B * hw * 2 * dm / JANAS_QK * sizeof(*m->catq));
         /* its own experts' cache, or the main one (block in the file). Its
            own holds every expert unless the caller says otherwise - the
            API counts the whole file in the memory it plans (api.c
@@ -2306,7 +2309,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->kv_heads);
     free(m->rope_cos_swa);
     free(m->ple_row);
-    free(m->ple_q);
+    janas_aligned_free(m->ple_q);
     free(m->rope_sin_swa);
     free(m->xres);
     free(m->xbr);
@@ -2318,19 +2321,19 @@ void janas_llm_model_free(struct janas_llm_model *m)
     janas_aligned_free(m->qkvz_split);
     janas_aligned_free(m->hd_gsg);
     janas_m_neurons_free(m);
-    free(m->xq);
-    free(m->attq);
-    free(m->attq2);
+    janas_aligned_free(m->xq);
+    janas_aligned_free(m->attq);
+    janas_aligned_free(m->attq2);
     free(m->pair_tok);
     free(m->pair_exp);
     free(m->order);
     free(m->glist);
     free(m->count);
-    free(m->xg);
-    free(m->hq);
-    free(m->xq2);
-    free(m->xg2);
-    free(m->hq2);
+    janas_aligned_free(m->xg);
+    janas_aligned_free(m->hq);
+    janas_aligned_free(m->xq2);
+    janas_aligned_free(m->xg2);
+    janas_aligned_free(m->hq2);
     free(m->tok_first);
     free(m->part_row0);
     free(m->part_tok);
@@ -2344,7 +2347,7 @@ void janas_llm_model_free(struct janas_llm_model *m)
     free(m->hid);
     free(m->mtp_hid);
     free(m->cat);
-    free(m->catq);
+    janas_aligned_free(m->catq);
     free(m->dh_w);
     free(m->dh_in);
     free(m->dh_ids);

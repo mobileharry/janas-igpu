@@ -33,6 +33,7 @@
  */
 #define _GNU_SOURCE
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -356,8 +357,8 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
         m->ng_emb = janas_m_out_alloc(m, 2 * G * dm * sizeof(float));
         m->ng_kq = janas_m_out_alloc(m, B * hd * sizeof(float));
         m->ng_val = janas_m_out_alloc(m, B * dm * sizeof(float));
-        m->ng_gv = malloc(B * hd * sizeof(float));
-        m->ng_raw = malloc(rb + 64);
+        m->ng_gv = janas_aligned_alloc(64, B * hd * sizeof(float));
+        m->ng_raw = janas_aligned_alloc(64, rb + 64);
         m->ng_q = malloc(B * dm / JANAS_QK * sizeof(*m->ng_q));
         if (!m->ng_emb || !m->ng_kq || !m->ng_val || !m->ng_gv || !m->ng_raw ||
             !m->ng_q) {
@@ -381,14 +382,24 @@ void janas_m_hc_free(struct janas_llm_model *m)
     janas_aligned_free(m->ng_emb);
     janas_aligned_free(m->ng_kq);
     janas_aligned_free(m->ng_val);
-    free(m->ng_gv);
-    free(m->ng_raw);
+    janas_aligned_free(m->ng_gv);
+    janas_aligned_free(m->ng_raw);
     free(m->ng_q);
     for (uint32_t l = 0; m->layers && l < m->n_layer; l++)
         free(m->layers[l].ng_conv);
 }
 
 /* --------------------------------------------------------- the products */
+
+/* a plain quantized matrix: not bf16, LookAtMyQuant, or a load-time Q8_0
+   mix whose inputs stay at bf16 */
+static int plain_quantized(const struct janas_llm_model *m,
+                           const struct janas_jns_tensor *t)
+{
+    return t->type != 0 && t->type != 30 && t->type != JANAS_LAMQ &&
+           !(t->reserved == JANAS_TENSOR_FLOAT_IN && t->type == JANAS_Q8_0 &&
+             m->hc_quant[0]);
+}
 
 /* y (n rows of t's rows) = scale t x (n rows of t's columns): bf16 on x at
    bf16 (xb), or a quantized matrix on x in Q8_K (q) */
@@ -565,6 +576,21 @@ static void run(struct janas_llm_model *m, void (*fn)(void *, int, int),
         janas_pool_run(m->compute, fn, t);
 }
 
+/* the streams' mix's SiLU, each element the same bits as on its own */
+struct silu_job {
+    float *lo;
+    size_t n;
+};
+
+static void silu_worker(void *arg, int tid, int n_threads)
+{
+    struct silu_job *j = arg;
+    for (size_t i = (size_t)tid; i < j->n; i += (size_t)n_threads) {
+        float v = j->lo[i];
+        j->lo[i] = v / (1.0f + janas_expf(-v));
+    }
+}
+
 /*
  * A mix of the block's streams, tokens first .. n - 1: the sublayer's input
  * in xn (and xq), inject (NULL: none, the last mix) in hc_inj.
@@ -588,10 +614,14 @@ hc_mix(struct janas_llm_model *m, const struct janas_jns_tensor *norm,
     const float *xb = m->hc_xn + (size_t)m->blk * hd + first * hd;
     float *lo = m->hc_lo + first * r, *lob = m->hc_lo + (size_t)m->blk * r;
     product(m, down, x, xb, m->hc_q, lo, (uint32_t)k, 1.0f / (float)m->hc_n);
-    for (size_t i = 0; i < k * r; i++) {
-        lo[i] = lo[i] / (1.0f + janas_expf(-lo[i]));
-        lob[i] = janas_m_round_bf16(lo[i]);
+    {
+        struct silu_job sj = {.lo = lo, .n = k * r};
+        if (sj.n >= 512 && m->compute)
+            janas_pool_run(m->compute, silu_worker, &sj);
+        else
+            silu_worker(&sj, 0, 1);
     }
+    janas_round_bf16_n(lo, lob, k * r);
     product(m, up, lo, lob, m->hc_q, m->hc_gate + first * hd, (uint32_t)k,
             1.0f);
     if (k == 1) {
@@ -613,6 +643,22 @@ hc_mix(struct janas_llm_model *m, const struct janas_jns_tensor *norm,
     m->phase[JANAS_PH_MIX] += now() - t0;
 }
 
+#if defined(__x86_64__)
+/* s += b * w, eight at a time: multiply and add as the scalar's, the same bits */
+__attribute__((target("avx2"))) static void combine_avx2(float *s, const float *b,
+                                                         float w, size_t dm)
+{
+    __m256 wv = _mm256_set1_ps(w);
+    size_t i = 0;
+    for (; i + 8 <= dm; i += 8)
+        _mm256_storeu_ps(
+            s + i, _mm256_add_ps(_mm256_loadu_ps(s + i),
+                                 _mm256_mul_ps(_mm256_loadu_ps(b + i), wv)));
+    for (; i < dm; i++)
+        s[i] += b[i] * w;
+}
+#endif
+
 /* every stream += the sublayer's output (in x) times 2 sigmoid(inject /
    hc_n) */
 static void combine_worker(void *arg, int tid, int n_threads)
@@ -626,6 +672,12 @@ static void combine_worker(void *arg, int tid, int n_threads)
         for (uint32_t c = 0; c < m->hc_n; c++) {
             float w = 2.0f * sigmoid(m->hc_inj[j * m->hc_n + c] * inv);
             float *s = m->hc_res + j * hd + c * dm;
+#if defined(__x86_64__)
+            if (m->avx2) {
+                combine_avx2(s, b, w, dm);
+                continue;
+            }
+#endif
             for (size_t i = 0; i < dm; i++)
                 s[i] += b[i] * w;
         }
@@ -845,6 +897,79 @@ static int ng_embed(struct janas_llm_model *m, const struct janas_seq *sq,
     return 0;
 }
 
+/* the n-gram table's rows of one piece, read and dequantized by the pool:
+   a token reads one small row per head from the file, and the reads'
+   latency paid one after the other was outside the eight phases' time */
+#define NG_EMBED_RAW 4096
+struct ng_embed_job {
+    struct janas_llm_model *m;
+    const uint32_t *rows; /* n * heads, token-major */
+    uint32_t r0, n, heads;
+    size_t rb;
+    atomic_int err;
+};
+
+static void ng_embed_worker(void *arg, int tid, int n_threads)
+{
+    struct ng_embed_job *j = arg;
+    struct janas_llm_model *m = j->m;
+    size_t dm = m->d_model, dim = m->ng_dim;
+    uint8_t raw[NG_EMBED_RAW];
+    uint32_t total = j->n * j->heads;
+    for (uint32_t it = (uint32_t)tid; it < total; it += (uint32_t)n_threads) {
+        if (atomic_load_explicit(&j->err, memory_order_relaxed))
+            return;
+        uint32_t jj = it / j->heads, h = it % j->heads;
+        uint32_t row = j->rows[it];
+        if (janas_jns_pread(&m->j, raw, j->rb,
+                            m->ng_tab->offset + (uint64_t)row * j->rb) != 0) {
+            atomic_store_explicit(&j->err, 1, memory_order_relaxed);
+            return;
+        }
+        janas_dequantize(
+            (int)m->ng_tab->type, raw,
+            m->ng_emb + (size_t)(j->r0 + jj) * dm + (size_t)h * dim, dim);
+    }
+}
+
+/* the embeddings of tokens pos0 .. pos0 + n - 1 into ng_emb rows r0 on */
+static int ng_embed_batch(struct janas_llm_model *m, struct janas_seq *sq,
+                          uint32_t pos0, uint32_t r0, uint32_t n)
+{
+    uint32_t heads = (m->ng_len - 1) * m->ng_per;
+    size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
+    int parallel = !m->ngl && !m->ple_ram && m->compute && rb &&
+                   rb <= NG_EMBED_RAW && (uint64_t)n * heads >= 2;
+    if (parallel) {
+        uint32_t total = n * heads;
+        uint32_t *rows = malloc((size_t)total * sizeof(*rows));
+        if (rows) {
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t tmp[JANAS_NG_MAX_HEADS];
+                ng_rows(m, sq, pos0 + j, tmp);
+                memcpy(rows + (size_t)j * heads, tmp,
+                       (size_t)heads * sizeof(*tmp));
+            }
+            struct ng_embed_job job = {.m = m,
+                                       .rows = rows,
+                                       .r0 = r0,
+                                       .n = n,
+                                       .heads = heads,
+                                       .rb = rb};
+            atomic_init(&job.err, 0);
+            janas_pool_run(m->compute, ng_embed_worker, &job);
+            int failed = atomic_load_explicit(&job.err, memory_order_relaxed);
+            free(rows);
+            return failed ? -1 : 0;
+        }
+    }
+    for (uint32_t j = 0; j < n; j++)
+        if (ng_embed(m, sq, pos0 + j,
+                     m->ng_emb + (size_t)(r0 + j) * m->d_model) != 0)
+            return -1;
+    return 0;
+}
+
 /* a piece of the pass: rows r0 .. r0 + n - 1 of the block, positions pos0
    on, of sequence sq */
 struct ng_job {
@@ -864,32 +989,34 @@ static void gate_worker(void *arg, int tid, int n_threads)
     const float *nk = f32(m, ly->ng_nkey), *nq = f32(m, ly->ng_nquery),
                 *nc = f32(m, ly->ng_nconv);
     float isd = 1.0f / sqrtf((float)dm);
-    for (uint32_t i = (uint32_t)tid; i < a->n; i += (uint32_t)n_threads) {
+    uint32_t hc = m->hc_n, total = a->n * hc;
+    for (uint32_t it = (uint32_t)tid; it < total; it += (uint32_t)n_threads) {
+        uint32_t i = it / hc, c = it % hc;
         uint32_t j = a->r0 + i;
         float *key = m->ng_kq + j * hd, *gv = m->ng_gv + j * hd;
         float *in = a->sq->ng_hist + (size_t)((a->pos0 + i) % m->ng_cap) * hd;
         const float *val = m->ng_val + j * dm;
-        for (uint32_t c = 0; c < m->hc_n; c++) {
-            float *kc = key + c * dm, *g = gv + c * dm;
-            rms_norm(kc, kc, nk + c * dm, (uint32_t)dm, m->eps);
-            /* the stream as a query, normalized, into gv for a moment */
-            rms_norm(g, m->hc_res + j * hd + c * dm, nq + c * dm, (uint32_t)dm,
-                     m->eps);
-            double dot = 0.0;
-            for (size_t k = 0; k < dm; k++)
-                dot += (double)kc[k] * g[k];
-            float s = (float)dot * isd;
-            float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
-            float gt = sigmoid(s > 0 ? mag : s < 0 ? -mag : 0.0f);
-            for (size_t k = 0; k < dm; k++)
-                g[k] = val[k] * gt;
-            rms_norm(in + c * dm, g, nc + c * dm, (uint32_t)dm, m->eps);
-        }
+        float *kc = key + c * dm, *g = gv + c * dm;
+        rms_norm(kc, kc, nk + c * dm, (uint32_t)dm, m->eps);
+        /* the stream as a query, normalized, into gv for a moment */
+        rms_norm(g, m->hc_res + j * hd + c * dm, nq + c * dm, (uint32_t)dm,
+                 m->eps);
+        double dot = 0.0;
+        for (size_t k = 0; k < dm; k++)
+            dot += (double)kc[k] * g[k];
+        float s = (float)dot * isd;
+        float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        float gt = sigmoid(s > 0 ? mag : s < 0 ? -mag : 0.0f);
+        for (size_t k = 0; k < dm; k++)
+            g[k] = val[k] * gt;
+        rms_norm(in + c * dm, g, nc + c * dm, (uint32_t)dm, m->eps);
     }
 }
 
 /* the conv over positions, dilated by ng_len, its silu, and the streams'
-   new values: stream += gated value + silu(conv) */
+   new values: stream += gated value + silu(conv). Channels are independent:
+   a chunk of them is a work item, so a single token fills the pool. */
+#define NG_CONV_CHUNK 64
 static void conv_worker(void *arg, int tid, int n_threads)
 {
     struct ng_job *a = arg;
@@ -897,7 +1024,10 @@ static void conv_worker(void *arg, int tid, int n_threads)
     const float *w = a->ly->ng_conv;
     const float *hist = a->sq->ng_hist;
     size_t hd = (size_t)m->hc_n * m->d_model, K = m->ng_kernel;
-    for (uint32_t i = (uint32_t)tid; i < a->n; i += (uint32_t)n_threads) {
+    uint32_t chunks = (uint32_t)((hd + NG_CONV_CHUNK - 1) / NG_CONV_CHUNK);
+    uint32_t total = a->n * chunks;
+    for (uint32_t it = (uint32_t)tid; it < total; it += (uint32_t)n_threads) {
+        uint32_t i = it / chunks, ch = it % chunks;
         uint32_t j = a->r0 + i, p = a->pos0 + i;
         const float *tap[8];
         for (size_t k = 0; k < K; k++) {
@@ -908,7 +1038,9 @@ static void conv_worker(void *arg, int tid, int n_threads)
         }
         float *s = m->hc_res + j * hd;
         const float *gv = m->ng_gv + j * hd;
-        for (size_t c = 0; c < hd; c++) {
+        size_t c0 = (size_t)ch * NG_CONV_CHUNK;
+        size_t c1 = c0 + NG_CONV_CHUNK < hd ? c0 + NG_CONV_CHUNK : hd;
+        for (size_t c = c0; c < c1; c++) {
             float acc = 0.0f;
             for (size_t k = 0; k < K; k++) {
                 float term = tap[k] ? w[c * K + k] * tap[k][c] : 0.0f;
@@ -937,11 +1069,7 @@ static int ng_begin(struct janas_llm_model *m, struct janas_seq *sq,
         return -1;
     for (uint32_t j = 0; j < n; j++)
         sq->ng_tok[(pos0 + j) % m->ng_cap] = tokens[j];
-    for (uint32_t j = 0; j < n; j++)
-        if (ng_embed(m, sq, pos0 + j,
-                     m->ng_emb + (size_t)(r0 + j) * m->d_model) != 0)
-            return -1;
-    return 0;
+    return ng_embed_batch(m, sq, pos0, r0, n);
 }
 
 int janas_m_hc_ng_begin(struct janas_llm_model *m, const int32_t *tokens,
@@ -991,19 +1119,45 @@ static int ng_layer(struct janas_llm_model *m, const struct layer *ly,
     size_t dm = m->d_model;
     float *eb = m->ng_emb + (size_t)m->blk * dm;
     to_bf16(m->ng_emb, eb, (size_t)n * dm);
-    product(m, ly->ng_key, m->ng_emb, eb, m->ng_q, m->ng_kq, n, 1.0f);
-    product(m, ly->ng_value, m->ng_emb, eb, m->ng_q, m->ng_val, n, 1.0f);
+    if (dm % JANAS_QK == 0 && plain_quantized(m, ly->ng_key) &&
+        plain_quantized(m, ly->ng_value)) {
+        size_t nb = dm / JANAS_QK;
+        for (uint32_t j = 0; j < n; j++)
+            janas_q8k_quantize(m->ng_emb + (size_t)j * dm,
+                               m->ng_q + (size_t)j * nb, (uint32_t)dm);
+        struct janas_matvec_task tkv[2] = {
+            {.type = (int)ly->ng_key->type,
+             .w = data(m, ly->ng_key),
+             .x = m->ng_q,
+             .y = m->ng_kq,
+             .rows = (uint32_t)ly->ng_key->dims[1],
+             .cols = dm,
+             .n_vec = n,
+             .x_stride = nb},
+            {.type = (int)ly->ng_value->type,
+             .w = data(m, ly->ng_value),
+             .x = m->ng_q,
+             .y = m->ng_val,
+             .rows = (uint32_t)ly->ng_value->dims[1],
+             .cols = dm,
+             .n_vec = n,
+             .x_stride = nb}};
+        janas_m_products(m, janas_m_gpu(m, 0), tkv, 2);
+    } else {
+        product(m, ly->ng_key, m->ng_emb, eb, m->ng_q, m->ng_kq, n, 1.0f);
+        product(m, ly->ng_value, m->ng_emb, eb, m->ng_q, m->ng_val, n, 1.0f);
+    }
     /* each piece's gates first, then its conv, which reads the inputs the
        gates wrote for the positions before */
     for (uint32_t i = 0; i < np; i++) {
-        if (job[i].n < 2)
-            gate_worker(&job[i], 0, 1);
-        else
+        if (m->compute)
             janas_pool_run(m->compute, gate_worker, &job[i]);
-        if (job[i].n < 2)
-            conv_worker(&job[i], 0, 1);
         else
+            gate_worker(&job[i], 0, 1);
+        if (m->compute)
             janas_pool_run(m->compute, conv_worker, &job[i]);
+        else
+            conv_worker(&job[i], 0, 1);
         job[i].sq->ng_hi = job[i].pos0 + job[i].n;
     }
     if (job != &one)

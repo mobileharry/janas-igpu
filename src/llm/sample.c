@@ -46,6 +46,8 @@ struct janas_sampler {
     float mu;
     float mu_ring[64];
     uint32_t n_draws;
+    /* speculative sampling's scratch; allocated on first use */
+    float *qwork, *specw;
 };
 
 struct janas_sampler *janas_sampler_create(uint32_t nv)
@@ -79,6 +81,8 @@ void janas_sampler_destroy(struct janas_sampler *s)
     free(s->wcount);
     free(s->prob);
     free(s->alt);
+    free(s->qwork);
+    free(s->specw);
     free(s);
 }
 
@@ -429,17 +433,16 @@ static void learn(struct janas_sampler *s, const float *lg, int32_t t,
     }
 }
 
-/* The plain draw, as it always was. */
-static int32_t draw_plain(struct janas_sampler *s, const float *lg,
-                          int filtered)
+/*
+ * Prepares the plain draw's candidates: sorted logits in s->cands[0..nc),
+ * replaced by unnormalized probabilities, and their sum. Temperature must be
+ * above 0. Shared by the normal draw and sampled speculative verification so
+ * both see the same target distribution.
+ */
+static uint32_t plain_prepare(struct janas_sampler *s, const float *lg,
+                              int filtered, double *sum_out)
 {
     const struct janas_sample_params *o = &s->p;
-    if (o->temperature <= 0) {
-        if (!filtered)
-            return argmax(lg, s->nv);
-        uint32_t n = filtered_cands(s, lg, 1, -INFINITY);
-        return n ? s->cands[0].id : -1;
-    }
     float mx = lg[argmax(lg, s->nv)];
     float floor = mx - 30.0f * o->temperature;
     uint32_t nc;
@@ -453,8 +456,10 @@ static int32_t draw_plain(struct janas_sampler *s, const float *lg,
         nc = all_cands(s, lg, floor, 0);
     if (nc == 0 && filtered) /* nothing allowed above the floor: below it */
         nc = filtered_cands(s, lg, k, -INFINITY);
-    if (nc == 0)
-        return -1;
+    if (nc == 0) {
+        *sum_out = 0;
+        return 0;
+    }
     /* the probabilities, relative to the best candidate left (with no filter
        that is the maximum itself, as it always was) */
     float top = s->cands[0].logit;
@@ -481,6 +486,25 @@ static int32_t draw_plain(struct janas_sampler *s, const float *lg,
             sum -= s->cands[i].logit;
         nc = kk;
     }
+    *sum_out = sum;
+    return nc;
+}
+
+/* The plain draw, as it always was. */
+static int32_t draw_plain(struct janas_sampler *s, const float *lg,
+                          int filtered)
+{
+    const struct janas_sample_params *o = &s->p;
+    if (o->temperature <= 0) {
+        if (!filtered)
+            return argmax(lg, s->nv);
+        uint32_t n = filtered_cands(s, lg, 1, -INFINITY);
+        return n ? s->cands[0].id : -1;
+    }
+    double sum = 0;
+    uint32_t nc = plain_prepare(s, lg, filtered, &sum);
+    if (nc == 0)
+        return -1;
     if (nc <= 1)
         s->forced++; /* the draw had no choice to make */
     double u = (double)(splitmix64(&s->rng) >> 11) * 0x1.0p-53 * sum;
@@ -857,16 +881,9 @@ int janas_sample_stages(const char *names, uint8_t *stage, int max)
     return n;
 }
 
-int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
-                           struct janas_token_lp *lp)
+static void commit_pick(struct janas_sampler *s, const float *logits,
+                        int32_t t, struct janas_token_lp *lp, float mu)
 {
-    int filtered = s->has_filter && s->filter.active(s->filter.ctx);
-    float mu = s->mu;
-    int32_t t = draw(s, adjusted(s, logits), filtered);
-    if (t < 0) {
-        s->mu = mu;
-        return -1;
-    }
     /* mu before this draw, for a rewind */
     s->mu_ring[s->n_draws++ % (sizeof s->mu_ring / sizeof *s->mu_ring)] = mu;
     if (lp && s->p.logprobs >= 0)
@@ -885,5 +902,264 @@ int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
         s->hist[s->n_hist++] = t;
     if (s->has_filter)
         s->filter.accept(s->filter.ctx, t);
+}
+
+int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
+                           struct janas_token_lp *lp)
+{
+    int filtered = s->has_filter && s->filter.active(s->filter.ctx);
+    float mu = s->mu;
+    int32_t t = draw(s, adjusted(s, logits), filtered);
+    if (t < 0) {
+        s->mu = mu;
+        return -1;
+    }
+    commit_pick(s, logits, t, lp, mu);
+    return t;
+}
+
+int janas_sampler_spec_ok(const struct janas_sampler *s)
+{
+    return s && s->p.temperature > 0 && !chain_asked(&s->p);
+}
+
+static uint32_t top_k_subset(struct cand *h, uint32_t k, const float *lg,
+                             const int32_t *ids, uint32_t n, int32_t nv,
+                             float floor)
+{
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int32_t id = ids[i];
+        float v = lg[i];
+        if (id < 0 || id >= nv || !isfinite(v) || v < floor)
+            continue;
+        struct cand c = (struct cand){v, id};
+        if (cnt == k) {
+            if (c.logit <= h[0].logit)
+                continue;
+            h[0] = c;
+            uint32_t p = 0;
+            for (;;) {
+                uint32_t l = 2 * p + 1, r = l + 1, m = p;
+                if (l < k && h[l].logit < h[m].logit)
+                    m = l;
+                if (r < k && h[r].logit < h[m].logit)
+                    m = r;
+                if (m == p)
+                    break;
+                struct cand t = h[p];
+                h[p] = h[m];
+                h[m] = t;
+                p = m;
+            }
+            continue;
+        }
+        h[cnt] = c;
+        uint32_t ch = cnt++;
+        while (ch && h[(ch - 1) / 2].logit > h[ch].logit) {
+            struct cand t = h[ch];
+            h[ch] = h[(ch - 1) / 2];
+            h[(ch - 1) / 2] = t;
+            ch = (ch - 1) / 2;
+        }
+    }
+    qsort(h, cnt, sizeof *h, cand_cmp);
+    return cnt;
+}
+
+int janas_sampler_draft_dist(const struct janas_sample_params *p,
+                             const float *logits, const int32_t *ids, uint32_t n,
+                             uint64_t *rng, int32_t nv, int32_t *token,
+                             float *q_token, int32_t *q_ids, float *q_probs,
+                             uint32_t *q_n, uint32_t cap)
+{
+    if (q_n)
+        *q_n = 0;
+    if (!p || !(p->temperature > 0) || !logits || !ids || !n || !rng ||
+        !token)
+        return -1;
+    uint32_t m = 0;
+    float mx = -INFINITY;
+    for (uint32_t i = 0; i < n; i++) {
+        int32_t id = ids[i];
+        float v = logits[i];
+        if (id < 0 || id >= nv || !isfinite(v))
+            continue;
+        m++;
+        if (v > mx)
+            mx = v;
+    }
+    uint32_t k =
+        p->top_k > 0 && (uint32_t)p->top_k < m ? (uint32_t)p->top_k : m;
+    struct cand *c = NULL;
+    if (!m || !(c = malloc((size_t)k * sizeof *c)))
+        return -1;
+    float floor = mx - 30.0f * p->temperature;
+    uint32_t nc = top_k_subset(c, k, logits, ids, n, nv, floor);
+    if (!nc) {
+        free(c);
+        return -1;
+    }
+    float top = c[0].logit;
+    double sum = 0;
+    for (uint32_t i = 0; i < nc; i++) {
+        c[i].logit = janas_expf((c[i].logit - top) / p->temperature);
+        sum += c[i].logit;
+    }
+    if (p->top_p > 0 && p->top_p < 1) {
+        double acc = 0;
+        uint32_t kk = 0;
+        while (kk < nc && acc < p->top_p * sum)
+            acc += c[kk++].logit;
+        nc = kk;
+        sum = acc;
+    }
+    if (p->min_p > 0) {
+        uint32_t kk = 1;
+        while (kk < nc && c[kk].logit >= p->min_p * c[0].logit)
+            kk++;
+        for (uint32_t i = kk; i < nc; i++)
+            sum -= c[i].logit;
+        nc = kk;
+    }
+    if (!nc || !(sum > 0)) {
+        free(c);
+        return -1;
+    }
+    double u = (double)(splitmix64(rng) >> 11) * 0x1.0p-53 * sum;
+    uint32_t chosen = nc - 1;
+    for (uint32_t i = 0; i + 1 < nc; i++) {
+        u -= c[i].logit;
+        if (u < 0) {
+            chosen = i;
+            break;
+        }
+    }
+    *token = c[chosen].id;
+    double prob = (double)c[chosen].logit / sum;
+    if (q_token)
+        *q_token = (float)prob;
+    if (q_n && q_ids && q_probs && cap && nc <= cap) {
+        for (uint32_t i = 0; i < nc; i++) {
+            q_ids[i] = c[i].id;
+            q_probs[i] = (float)((double)c[i].logit / sum);
+        }
+        *q_n = nc;
+    }
+    free(c);
+    return 0;
+}
+
+#define SPEC_P_MAX 512
+#define SPEC_Q_MAX 512
+
+static int32_t spec_fallback(struct janas_sampler *s, const float *logits,
+                             struct janas_token_lp *lp, int32_t draft,
+                             int *accepted)
+{
+    int32_t t = janas_sampler_pick(s, logits, lp);
+    if (t >= 0 && accepted)
+        *accepted = t == draft;
+    return t;
+}
+
+int32_t janas_sampler_pick_spec(struct janas_sampler *s, const float *logits,
+                                struct janas_token_lp *lp, int32_t draft,
+                                const int32_t *q_ids, const float *q_probs,
+                                uint32_t q_n, int *accepted)
+{
+    if (accepted)
+        *accepted = 0;
+    if (!s || !logits)
+        return -1;
+    if (!janas_sampler_spec_ok(s) || !q_n || q_n > SPEC_Q_MAX || !q_ids ||
+        !q_probs)
+        return spec_fallback(s, logits, lp, draft, accepted);
+    if (!s->qwork && !(s->qwork = calloc(s->nv, sizeof(float))))
+        return spec_fallback(s, logits, lp, draft, accepted);
+    if (!s->specw && !(s->specw = malloc((size_t)s->nv * sizeof(float))))
+        return spec_fallback(s, logits, lp, draft, accepted);
+    double qsum = 0;
+    for (uint32_t i = 0; i < q_n; i++) {
+        int32_t id = q_ids[i];
+        double pr = q_probs[i];
+        if (id < 0 || (uint32_t)id >= s->nv || !isfinite(pr) || pr < 0)
+            return spec_fallback(s, logits, lp, draft, accepted);
+        qsum += pr;
+    }
+    if (!(qsum > 0))
+        return spec_fallback(s, logits, lp, draft, accepted);
+    for (uint32_t i = 0; i < q_n; i++)
+        s->qwork[q_ids[i]] += (float)((double)q_probs[i] / qsum);
+    float mu = s->mu;
+    const float *adj = adjusted(s, logits);
+    int filtered = s->has_filter && s->filter.active(s->filter.ctx);
+    double psum = 0;
+    uint32_t nc = plain_prepare(s, adj, filtered, &psum);
+    int32_t t = -1;
+    int acc = 0;
+    if (!nc) {
+        t = -1;
+        goto done;
+    }
+    if (nc > SPEC_P_MAX) {
+        for (uint32_t i = 0; i < q_n; i++)
+            s->qwork[q_ids[i]] = 0;
+        return spec_fallback(s, logits, lp, draft, accepted);
+    }
+    if (nc <= 1)
+        s->forced++;
+    double px = 0;
+    for (uint32_t i = 0; i < nc; i++)
+        if (s->cands[i].id == draft) {
+            px = (double)s->cands[i].logit / psum;
+            break;
+        }
+    double qx = draft >= 0 && (uint32_t)draft < s->nv
+                    ? (double)s->qwork[draft]
+                    : 0.0;
+    double u = (double)(splitmix64(&s->rng) >> 11) * 0x1.0p-53;
+    if (qx > 0 && px > 0 && (px >= qx || u * qx < px)) {
+        t = draft;
+        acc = 1;
+    } else {
+        double total = 0;
+        for (uint32_t i = 0; i < nc; i++) {
+            double py = (double)s->cands[i].logit / psum;
+            double qy = (double)s->qwork[s->cands[i].id];
+            double w = py - qy;
+            if (w > 0) {
+                s->specw[i] = (float)w;
+                total += w;
+            } else
+                s->specw[i] = 0;
+        }
+        uint32_t pick = 0;
+        if (total > 0) {
+            double uu = aside(s) * total;
+            uint32_t last = 0;
+            pick = nc;
+            for (uint32_t i = 0; i < nc; i++) {
+                double w = s->specw[i];
+                if (w > 0) {
+                    last = i;
+                    if (uu < w) {
+                        pick = i;
+                        break;
+                    }
+                    uu -= w;
+                }
+            }
+            if (pick == nc)
+                pick = last;
+        }
+        t = s->cands[pick].id;
+    }
+    commit_pick(s, logits, t, lp, mu);
+done:
+    for (uint32_t i = 0; i < q_n; i++)
+        s->qwork[q_ids[i]] = 0;
+    if (accepted)
+        *accepted = acc;
     return t;
 }

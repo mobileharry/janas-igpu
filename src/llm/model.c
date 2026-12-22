@@ -1603,6 +1603,52 @@ void janas_llm_mtp_note_tokens(struct janas_llm_model *m, const int32_t *tokens,
     }
 }
 
+/* Runs the MTP block's last row and the draft head's logits over dh_n. */
+static int mtp_head_logits(struct janas_llm_model *m, const int32_t *tokens,
+                           const float *hidden, uint32_t n, uint32_t pos0)
+{
+    if (janas_llm_mtp_forward(m, tokens, hidden, n, pos0, NULL, 0) != 0)
+        return -1;
+    janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, 0),
+                            1); /* one-row head */
+    double td = now();
+    size_t nbd = m->d_model / JANAS_QK;
+    struct janas_matvec_task t = {.type = m->dh_panels == 2 ? JANAS_Q8_0
+                                          : m->dh_panels    ? JANAS_PTQ1_0
+                                                         : (int)m->output->type,
+                                  .w = m->dh_w,
+                                  .x = m->xq + (n - 1) * nbd,
+                                  .y = m->dh_logits,
+                                  .rows = m->dh_n,
+                                  .cols = m->d_model};
+    janas_m_products(m, janas_m_gpu(m, 0), &t, 1);
+    m->phase[JANAS_PH_OUTPUT] += now() - td;
+    return 0;
+}
+
+int janas_llm_mtp_draft_prep(struct janas_llm_model *m, const int32_t *tokens,
+                             const float *hidden, uint32_t n, uint32_t pos0,
+                             const int32_t **ids, const float **logits,
+                             uint32_t *n_rows)
+{
+    if (!janas_llm_mtp_sampled_ok(m))
+        return -1;
+    if (mtp_head_logits(m, tokens, hidden, n, pos0) != 0)
+        return -1;
+    if (ids)
+        *ids = m->dh_ids;
+    if (logits)
+        *logits = m->dh_logits;
+    if (n_rows)
+        *n_rows = m->dh_n;
+    return 0;
+}
+
+int janas_llm_mtp_sampled_ok(const struct janas_llm_model *m)
+{
+    return m && m->mtp && !m->asst && !m->eg;
+}
+
 int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
                         const float *hidden, uint32_t n, uint32_t pos0,
                         int32_t *token, float *conf)
@@ -1625,21 +1671,8 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
             m, janas_tuner_best(&m->tuner, janas_tune_class(n)), n);
         return janas_m_eagle_draft(m, tokens, hidden, n, pos0, token, conf);
     }
-    if (janas_llm_mtp_forward(m, tokens, hidden, n, pos0, NULL, 0) != 0)
+    if (mtp_head_logits(m, tokens, hidden, n, pos0) != 0)
         return -1;
-    janas_m_apply_candidate(m, janas_tuner_best(&m->tuner, 0),
-                            1); /* one-row head */
-    double td = now();
-    size_t nbd = m->d_model / JANAS_QK;
-    struct janas_matvec_task t = {.type = m->dh_panels == 2 ? JANAS_Q8_0
-                                          : m->dh_panels    ? JANAS_PTQ1_0
-                                                         : (int)m->output->type,
-                                  .w = m->dh_w,
-                                  .x = m->xq + (n - 1) * nbd,
-                                  .y = m->dh_logits,
-                                  .rows = m->dh_n,
-                                  .cols = m->d_model};
-    janas_m_products(m, janas_m_gpu(m, 0), &t, 1);
     /* the best row and its softmax probability within the head */
     float *l = m->dh_logits, mx = l[0];
     uint32_t best = 0;
@@ -1658,7 +1691,6 @@ int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
         sum += janas_exp_det(l[i] - mx);
     *token = m->dh_ids[best];
     *conf = (float)(1.0 / sum);
-    m->phase[JANAS_PH_OUTPUT] += now() - td;
     return 0;
 }
 

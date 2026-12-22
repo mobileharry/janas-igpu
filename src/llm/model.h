@@ -492,6 +492,18 @@ const float *janas_llm_mtp_hidden(const struct janas_llm_model *m);
 int janas_llm_mtp_draft(struct janas_llm_model *m, const int32_t *tokens,
                         const float *hidden, uint32_t n, uint32_t pos0,
                         int32_t *token, float *conf);
+/*
+ * The MTP draft head's logits over its draft vocabulary (ids, n_rows), for
+ * the sampling-aware draft proposal. Only a standard MTP block has them:
+ * -1 for the assistant or an EAGLE-3 head, else 0. The pointers belong to
+ * the model and are overwritten by the next MTP draft call.
+ */
+int janas_llm_mtp_draft_prep(struct janas_llm_model *m, const int32_t *tokens,
+                             const float *hidden, uint32_t n, uint32_t pos0,
+                             const int32_t **ids, const float **logits,
+                             uint32_t *n_rows);
+/* Whether the sampled-draft path can use this model's standard MTP block. */
+int janas_llm_mtp_sampled_ok(const struct janas_llm_model *m);
 void janas_llm_mtp_note_tokens(struct janas_llm_model *m, const int32_t *tokens,
                                uint32_t n);
 

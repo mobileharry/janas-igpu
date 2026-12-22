@@ -145,4 +145,38 @@ int32_t janas_sampler_pick(struct janas_sampler *s, const float *logits,
 /* Draws that had one candidate left, since the sampler was created. */
 uint32_t janas_sampler_forced(const struct janas_sampler *s);
 
+/*
+ * Sampled speculative decoding: 1 when pick_spec can use the plain draw
+ * (temperature > 0 and no llama.cpp-style chain stages asked).
+ */
+int janas_sampler_spec_ok(const struct janas_sampler *s);
+
+/*
+ * Draw one draft token from logits over ids[0..n) (the MTP draft head's rows)
+ * using the plain temperature/top_k/top_p/min_p filters in p. Advances rng by
+ * one step. When the normalized proposal distribution fits cap entries,
+ * q_ids/q_probs get its support and *q_n its size; otherwise *q_n is 0 (the
+ * token is still drawn and the caller keeps equality acceptance). Returns 0,
+ * or -1 when nothing can be drawn.
+ */
+int janas_sampler_draft_dist(const struct janas_sample_params *p,
+                             const float *logits, const int32_t *ids, uint32_t n,
+                             uint64_t *rng, int32_t nv, int32_t *token,
+                             float *q_token, int32_t *q_ids, float *q_probs,
+                             uint32_t *q_n, uint32_t cap);
+
+/*
+ * Picks the target token at a verified draft position. With a plain draw and
+ * a non-empty proposal q, accepts the draft with probability min(1,p/q) from
+ * one uniform of the sampler's own sequence, and on rejection draws from the
+ * normalized residual max(p-q,0) with an aside uniform; the target
+ * distribution is preserved. *accepted is 1 only for an accepted draft.
+ * Without q (or outside the plain draw), performs the normal pick and sets
+ * *accepted = (token == draft), as equality acceptance.
+ */
+int32_t janas_sampler_pick_spec(struct janas_sampler *s, const float *logits,
+                                struct janas_token_lp *lp, int32_t draft,
+                                const int32_t *q_ids, const float *q_probs,
+                                uint32_t q_n, int *accepted);
+
 #endif

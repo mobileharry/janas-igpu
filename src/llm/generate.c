@@ -13,6 +13,11 @@
 #include <time.h>
 
 #define MAX_SPEC_K JANAS_GEN_MAX_K
+#define SPEC_Q_CAP 256 /* support of a sampled MTP proposal kept for verification */
+/* The MTP draft head is sharper than the target's top-k/top-p sampling
+   distribution: the proposal q is tempered, the target p and its acceptance
+   check unchanged (R35 screening: 0.7/1.0/1.4/1.8, 1.4 best). */
+#define MTP_DRAFT_TEMP_SCALE 1.4f
 /* passes without drafting before spec_auto retries: doubles after every
    retry that still does not pay, back to the minimum when one does */
 #define AUTO_RETRY_MIN 32
@@ -202,6 +207,41 @@ static int plan_drafts(const struct planner *p, const float *survs, int avail)
     return best;
 }
 
+struct mtp_sample {
+    uint64_t rng; /* draft proposal's own sequence, not the target sampler's */
+    struct janas_sample_params p;
+    uint32_t cap;
+    int32_t *q_ids;
+    float *q_probs;
+    uint32_t *q_n;
+};
+
+static int mtp_draft_sampled(struct janas_llm_model *m, const int32_t *tokens,
+                             const float *hidden, uint32_t n, uint32_t pos0,
+                             struct mtp_sample *ms, int idx, int32_t *token,
+                             float *conf)
+{
+    const int32_t *ids = NULL;
+    const float *lg = NULL;
+    uint32_t nr = 0;
+    if (janas_llm_mtp_draft_prep(m, tokens, hidden, n, pos0, &ids, &lg,
+                                 &nr) != 0)
+        return -1;
+    uint32_t qn = 0;
+    int32_t qt = 0;
+    float qp = 0;
+    if (janas_sampler_draft_dist(&ms->p, lg, ids, nr, &ms->rng,
+                                 (int32_t)janas_llm_model_n_vocab(m), &qt, &qp,
+                                 ms->q_ids + (size_t)idx * ms->cap,
+                                 ms->q_probs + (size_t)idx * ms->cap, &qn,
+                                 ms->cap) != 0)
+        return -1;
+    ms->q_n[idx] = qn;
+    *token = qt;
+    *conf = qp;
+    return 0;
+}
+
 /*
  * After a pass at position pos that accepted acc drafts: the MTP rows of the
  * new tokens (token t_{i+1} with the main model's h_i, at position i, for
@@ -212,8 +252,8 @@ static int plan_drafts(const struct planner *p, const float *survs, int avail)
  */
 static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
                     uint32_t pos, uint32_t acc, int k, int drafting,
-                    float min_conf, struct planner *pl, float *hrow,
-                    int32_t *draft, float *survs, int *n_draft)
+                    float min_conf, struct planner *pl, struct mtp_sample *ms,
+                    float *hrow, int32_t *draft, float *survs, int *n_draft)
 {
     /* a row of hidden state: d_model, or qwen4exp's streams */
     uint32_t dm = janas_llm_model_hidden_width(m);
@@ -224,8 +264,11 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
                                      janas_llm_model_hidden(m), acc + 1, pos,
                                      NULL, 0);
     float conf;
-    if (janas_llm_mtp_draft(m, hist + pos + 1, janas_llm_model_hidden(m),
-                            acc + 1, pos, &draft[0], &conf) != 0)
+    if (ms ? mtp_draft_sampled(m, hist + pos + 1, janas_llm_model_hidden(m),
+                               acc + 1, pos, ms, 0, &draft[0], &conf) != 0
+           : janas_llm_mtp_draft(m, hist + pos + 1,
+                                 janas_llm_model_hidden(m), acc + 1, pos,
+                                 &draft[0], &conf) != 0)
         return -1;
     /* a chained draft counts only if every one before it is accepted too:
        the chain goes on while the product of the probabilities, the
@@ -245,8 +288,10 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
         double tc = now();
         uint32_t at = janas_llm_mtp_chain_fixed(m) ? pos + acc
                                                    : pos + acc + (uint32_t)got;
-        if (janas_llm_mtp_draft(m, &draft[got - 1], hrow, 1, at, &draft[got],
-                                &conf) != 0 ||
+        if ((ms ? mtp_draft_sampled(m, &draft[got - 1], hrow, 1, at, ms, got,
+                                    &draft[got], &conf)
+                : janas_llm_mtp_draft(m, &draft[got - 1], hrow, 1, at,
+                                      &draft[got], &conf)) != 0 ||
             (surv *= conf) < min_conf)
             break; /* past the context, or not sure enough */
         survs[got] = surv;
@@ -302,6 +347,15 @@ struct janas_llm_session {
     int32_t mdraft[MAX_SPEC_K];
     float msurv[MAX_SPEC_K];
     int n_mdraft; /* MTP drafts ready for the next pass */
+    int sampled_mtp; /* JANAS_MTP_SAMPLED: sampled proposal and verification */
+    int pl_persist;  /* planner's shared calibration file stays untouched */
+    uint64_t drng;   /* draft proposals' own random sequence */
+    int32_t mq_ids[MAX_SPEC_K][SPEC_Q_CAP];
+    float mq_probs[MAX_SPEC_K][SPEC_Q_CAP];
+    uint32_t mq_n[MAX_SPEC_K];
+    int pl_sig_on;
+    float pl_sig_t, pl_sig_p, pl_sig_min;
+    int32_t pl_sig_k;
     /* the drafting model: the last position whose KV it holds for certain,
        and room for its logits */
     uint32_t dpos;
@@ -323,6 +377,58 @@ struct janas_llm_session {
 };
 
 static void on_seq(const struct janas_llm_session *s);
+
+static int sampled_mtp_on(const struct janas_llm_session *s)
+{
+    const char *e = getenv("JANAS_MTP_SAMPLED");
+    if (!e || !*e || atoi(e) == 0)
+        return 0;
+    if (!s->mtp || s->o.spec_mode != JANAS_SPEC_MTP || s->o.draft)
+        return 0;
+    if (!janas_llm_mtp_sampled_ok(s->m))
+        return 0;
+    return janas_sampler_spec_ok(s->smp);
+}
+
+static void mtp_sampled_refresh(struct janas_llm_session *s)
+{
+    int was = s->sampled_mtp;
+    int now = sampled_mtp_on(s);
+    int reset_pl =
+        now && (!was || !s->pl_sig_on || s->pl_sig_t != s->o.temperature ||
+                s->pl_sig_k != s->o.top_k || s->pl_sig_p != s->o.top_p ||
+                s->pl_sig_min != s->o.min_p);
+    s->sampled_mtp = now;
+    if (now) {
+        if (reset_pl) {
+            memset(s->pl.tried, 0, sizeof s->pl.tried);
+            memset(s->pl.won, 0, sizeof s->pl.won);
+            s->pl.chain = 0;
+        }
+        s->pl_sig_on = 1;
+        s->pl_sig_t = s->o.temperature;
+        s->pl_sig_k = s->o.top_k;
+        s->pl_sig_p = s->o.top_p;
+        s->pl_sig_min = s->o.min_p;
+        s->pl_persist = 0;
+    } else if (was) {
+        s->pl_sig_on = 0;
+        s->pl_persist = 0;
+    } else {
+        s->pl_sig_on = 0;
+    }
+    if (was != now)
+        memset(s->mq_n, 0, sizeof s->mq_n);
+}
+
+static uint64_t draft_seed(uint64_t seed)
+{
+    uint64_t z = seed ^ 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return z ? z : 0x9e3779b97f4a7c15ull;
+}
 
 /* the checkpoints from position `from` on dropped (0: all) */
 static void ck_drop_from(struct janas_llm_session *s, uint32_t from)
@@ -494,6 +600,7 @@ int janas_llm_session_slide(struct janas_llm_session *s, uint32_t keep,
     s->ret = s->ret > keep + drop ? s->ret - drop : keep;
     s->call_start = s->n; /* positions moved: no rolling back across this */
     s->n_mdraft = 0;      /* the drafts were for the old positions */
+    memset(s->mq_n, 0, sizeof s->mq_n);
     return 0;
 }
 
@@ -534,6 +641,7 @@ float janas_llm_session_temperature(struct janas_llm_session *s, float t)
     if (t >= 0.0f) {
         s->o.temperature = t;
         janas_sampler_temperature(s->smp, t);
+        mtp_sampled_refresh(s);
     }
     return was;
 }
@@ -556,6 +664,7 @@ int janas_llm_session_set_options(struct janas_llm_session *s,
     if (sampler_setup(s) != 0)
         return -1;
     s->seeded_at = s->n;
+    s->drng = draft_seed(o->seed);
     /*
      * The MTP block's KV cache has no rows for what ran without it, so a
      * block turned on mid-sequence waits for a reset. Turning the drafts
@@ -568,8 +677,11 @@ int janas_llm_session_set_options(struct janas_llm_session *s,
      * switch, 20.6 after, with no draft in between).
      */
     s->mtp = janas_llm_model_has_mtp(s->m) && (was_mtp || s->n_kv == 0);
-    if (!s->mtp)
+    if (!s->mtp) {
         s->n_mdraft = 0;
+        memset(s->mq_n, 0, sizeof s->mq_n);
+    }
+    mtp_sampled_refresh(s);
     if (o->draft && !s->dlogits) {
         s->dlogits = malloc((size_t)s->nv * sizeof(float));
         if (!s->dlogits)
@@ -607,8 +719,19 @@ janas_llm_session_create(struct janas_llm_model *m,
         janas_llm_session_destroy(s);
         return NULL;
     }
+    s->drng = draft_seed(o->seed);
     s->retry = AUTO_RETRY_MIN;
-    planner_load(s);
+    s->pl_persist = 1;
+    s->sampled_mtp = sampled_mtp_on(s);
+    if (s->sampled_mtp) {
+        s->pl_persist = 0;
+        s->pl_sig_on = 1;
+        s->pl_sig_t = s->o.temperature;
+        s->pl_sig_k = s->o.top_k;
+        s->pl_sig_p = s->o.top_p;
+        s->pl_sig_min = s->o.min_p;
+    } else
+        planner_load(s);
     return s;
 }
 
@@ -618,7 +741,8 @@ void janas_llm_session_destroy(struct janas_llm_session *s)
         free(s->dlogits);
     if (!s)
         return;
-    planner_save(s);
+    if (s->pl_persist)
+        planner_save(s);
     ck_drop(s);
     if (janas_llm_model_vocab_owner(s->m) == s) {
         janas_llm_model_set_vocab(s->m, NULL, 0);
@@ -644,6 +768,7 @@ void janas_llm_session_reset(struct janas_llm_session *s)
     s->n = s->n_kv = s->ret = s->call_start = 0;
     s->seeded_at = 0;
     s->n_mdraft = 0;
+    memset(s->mq_n, 0, sizeof s->mq_n);
     s->mtp = janas_llm_model_has_mtp(s->m);
     memset(s->lp_pos, 0, sizeof(s->lp_pos));
 }
@@ -702,6 +827,7 @@ int janas_llm_session_restore(struct janas_llm_session *s,
     s->seeded_at = 0; /* a conversation put back: its draws were its own */
     s->n_kv = s->call_start = sv->n_kv;
     s->n_mdraft = 0;
+    memset(s->mq_n, 0, sizeof s->mq_n);
     memset(s->lp_pos, 0, sizeof(s->lp_pos));
     s->dpos_set = 0;
     if (sv->dst && s->o.draft &&
@@ -841,6 +967,7 @@ int janas_llm_session_truncate(struct janas_llm_session *s, uint32_t n)
     if (s->call_start > s->n_kv)
         s->call_start = s->n_kv;
     s->n_mdraft = 0;
+    memset(s->mq_n, 0, sizeof s->mq_n);
     if (s->dpos_set && s->dpos >= s->n_kv)
         s->dpos_set = 0; /* the drafting model starts over */
     return 0;
@@ -899,6 +1026,7 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
     s->n += n;
     s->ret = s->n;
     s->n_mdraft = 0; /* they followed the old last token */
+    memset(s->mq_n, 0, sizeof s->mq_n);
     if (s->mtp)
         janas_llm_mtp_note_tokens(s->m, tokens, n);
     return 0;
@@ -1012,6 +1140,18 @@ static int32_t sample(struct janas_llm_session *s, const float *lg, uint32_t at)
 {
     struct janas_token_lp *lp = s->lp ? &s->lp[at % LP_RING] : NULL;
     int32_t t = janas_sampler_pick(s->smp, lg, lp);
+    if (lp)
+        s->lp_pos[at % LP_RING] = t >= 0 && s->o.logprobs ? at + 1 : 0;
+    return t;
+}
+
+static int32_t sample_spec(struct janas_llm_session *s, const float *lg,
+                           uint32_t at, int32_t draft, const int32_t *q_ids,
+                           const float *q_probs, uint32_t q_n, int *accepted)
+{
+    struct janas_token_lp *lp = s->lp ? &s->lp[at % LP_RING] : NULL;
+    int32_t t = janas_sampler_pick_spec(s->smp, lg, lp, draft, q_ids, q_probs,
+                                        q_n, accepted);
     if (lp)
         s->lp_pos[at % LP_RING] = t >= 0 && s->o.logprobs ? at + 1 : 0;
     return t;
@@ -1210,18 +1350,45 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
        stop token ends the pass (and is never counted as accepted) */
     int acc = 0;
     int32_t t;
-    for (;;) {
-        double ts = now();
-        t = sample(s, s->logits + (size_t)acc * nv, s->n);
-        s->st.sample_seconds += now() - ts;
-        if (t < 0)
-            return -1; /* the filter allows nothing: a broken grammar */
-        if (acc < nd && t == block[acc + 1] && !is_stop(o, t)) {
-            s->hist[s->n++] = t;
-            acc++;
-            continue;
+    if (s->sampled_mtp) {
+        for (;;) {
+            if (acc < nd) {
+                int accepted = 0;
+                double ts = now();
+                t = sample_spec(s, s->logits + (size_t)acc * nv, s->n,
+                                block[acc + 1], s->mq_ids[acc],
+                                s->mq_probs[acc], s->mq_n[acc], &accepted);
+                s->st.sample_seconds += now() - ts;
+                if (t < 0)
+                    return -1;
+                if (accepted && !is_stop(o, t)) {
+                    s->hist[s->n++] = t;
+                    acc++;
+                    continue;
+                }
+                break;
+            }
+            double ts = now();
+            t = sample(s, s->logits + (size_t)acc * nv, s->n);
+            s->st.sample_seconds += now() - ts;
+            if (t < 0)
+                return -1;
+            break;
         }
-        break;
+    } else {
+        for (;;) {
+            double ts = now();
+            t = sample(s, s->logits + (size_t)acc * nv, s->n);
+            s->st.sample_seconds += now() - ts;
+            if (t < 0)
+                return -1; /* the filter allows nothing: a broken grammar */
+            if (acc < nd && t == block[acc + 1] && !is_stop(o, t)) {
+                s->hist[s->n++] = t;
+                acc++;
+                continue;
+            }
+            break;
+        }
     }
     s->hist[s->n++] = t;
     s->n_kv = pos + (uint32_t)acc + 1;
@@ -1301,12 +1468,24 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
     /* the MTP rows of the new tokens always (the block's KV cache must stay
        complete for later turns), drafts only when generation goes on */
     if (s->mtp) {
+        struct mtp_sample msc = {.rng = s->drng,
+                                 .p = {.temperature =
+                                           o->temperature * MTP_DRAFT_TEMP_SCALE,
+                                       .top_k = o->top_k,
+                                       .top_p = o->top_p,
+                                       .min_p = o->min_p},
+                                 .cap = SPEC_Q_CAP,
+                                 .q_ids = &s->mq_ids[0][0],
+                                 .q_probs = &s->mq_probs[0][0],
+                                 .q_n = s->mq_n};
         if (mtp_step(m, s->hist, pos, (uint32_t)acc,
                      plan ? drafts_cap(m, o->spec_k) : o->spec_k,
                      s->off_left == 0 && !is_stop(o, t), o->spec_min_conf,
-                     plan ? &s->pl : NULL, s->hrow, s->mdraft, s->msurv,
-                     &s->n_mdraft) != 0)
+                     plan ? &s->pl : NULL, s->sampled_mtp ? &msc : NULL,
+                     s->hrow, s->mdraft, s->msurv, &s->n_mdraft) != 0)
             return -1;
+        if (s->sampled_mtp)
+            s->drng = msc.rng;
     }
     s->st.decode_seconds += now() - t0;
     *token = s->hist[s->ret++];

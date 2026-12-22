@@ -10,6 +10,7 @@
  * change what they should; mirostat and XTC draw again the same after a
  * rewind; the stages' names read as llama.cpp writes them.
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +173,132 @@ static void chain(void)
     janas_sampler_destroy(b);
 }
 
+/* Sampled speculative decoding: draft distributions, acceptance/residual
+   preserve the target distribution, and an empty q falls back to equality. */
+static void spec(void)
+{
+    enum { SNV = 4, TRIALS = 40000 };
+    const float lg[SNV] = {2.0f, 1.0f, -1.0f, -2.0f};
+    const int32_t draft_ids[2] = {0, 2};
+    const float draft_logits[2] = {2.0f, 1.0f};
+    float sum = 0, p[SNV];
+    float mx = lg[0];
+    for (int i = 1; i < SNV; i++)
+        if (lg[i] > mx)
+            mx = lg[i];
+    for (int i = 0; i < SNV; i++)
+        sum += p[i] = expf(lg[i] - mx);
+    for (int i = 0; i < SNV; i++)
+        p[i] /= sum;
+
+    /* draft_dist: filters and maps ids, q is normalized and sums to 1 */
+    struct janas_sample_params pd = {.temperature = 1.0f, .top_k = 0,
+                                     .top_p = 1.0f, .min_p = 0.0f};
+    uint64_t drng = 1234567;
+    int32_t q_ids[8];
+    float q_probs[8];
+    uint32_t q_n = 99;
+    int32_t dtok = -1;
+    float qp = 0;
+    int dcount[2] = {0, 0};
+    for (int i = 0; i < TRIALS; i++) {
+        CHECK(janas_sampler_draft_dist(&pd, draft_logits, draft_ids, 2, &drng,
+                                       SNV, &dtok, &qp, q_ids, q_probs, &q_n,
+                                       8) == 0,
+              "draft_dist failed");
+        CHECK(dtok == q_ids[0] || dtok == q_ids[1], "draft token outside q");
+        CHECK(q_n == 2, "draft support: %u", q_n);
+        CHECK(fabsf(q_probs[0] + q_probs[1] - 1.0f) < 1e-5f,
+              "draft q not normalized");
+        if (dtok == 0)
+            dcount[0]++;
+        else if (dtok == 2)
+            dcount[1]++;
+    }
+    double eq = exp(1.0) / (1 + exp(1.0));
+    CHECK(fabs((double)dcount[0] / TRIALS - eq) < 0.015,
+          "draft sampling 0: %.3f against %.3f", (double)dcount[0] / TRIALS,
+          eq);
+    CHECK(janas_sampler_draft_dist(&pd, draft_logits, draft_ids, 2, &drng, SNV,
+                                   &dtok, &qp, q_ids, q_probs, &q_n, 1) == 0 &&
+              q_n == 0,
+          "cap=1 should keep no support but still draw");
+    /* draft filters: top_k, top_p and min_p keep only the top candidate */
+    struct janas_sample_params p1 = {.temperature = 1.0f, .top_k = 1};
+    CHECK(janas_sampler_draft_dist(&p1, draft_logits, draft_ids, 2, &drng,
+                                   SNV, &dtok, &qp, q_ids, q_probs, &q_n,
+                                   8) == 0 &&
+              q_n == 1 && q_ids[0] == 0 && dtok == 0 &&
+              fabsf(q_probs[0] - 1.0f) < 1e-5f,
+          "draft top_k=1 filter");
+    struct janas_sample_params pp = {.temperature = 1.0f, .top_p = 0.7f};
+    CHECK(janas_sampler_draft_dist(&pp, draft_logits, draft_ids, 2, &drng,
+                                   SNV, &dtok, &qp, q_ids, q_probs, &q_n,
+                                   8) == 0 &&
+              q_n == 1 && q_ids[0] == 0 && dtok == 0,
+          "draft top_p=0.7 filter");
+    struct janas_sample_params pm = {.temperature = 1.0f, .min_p = 0.5f};
+    CHECK(janas_sampler_draft_dist(&pm, draft_logits, draft_ids, 2, &drng,
+                                   SNV, &dtok, &qp, q_ids, q_probs, &q_n,
+                                   8) == 0 &&
+              q_n == 1 && q_ids[0] == 0 && dtok == 0,
+          "draft min_p=0.5 filter");
+
+    /* pick_spec: draft from q, target p over all four, output follows p */
+    struct janas_sampler *s = janas_sampler_create(SNV);
+    struct janas_sample_params pt = {.temperature = 1.0f, .top_k = 0,
+                                     .top_p = 1.0f, .min_p = 0.0f};
+    janas_sampler_set(s, &pt, 777);
+    int count[SNV] = {0};
+    uint64_t qrng = 987654321;
+    for (int i = 0; i < TRIALS; i++) {
+        CHECK(janas_sampler_draft_dist(&pd, draft_logits, draft_ids, 2, &qrng,
+                                       SNV, &dtok, &qp, q_ids, q_probs, &q_n,
+                                       8) == 0,
+              "q draw failed");
+        int acc = -1;
+        int32_t t =
+            janas_sampler_pick_spec(s, lg, NULL, dtok, q_ids, q_probs, q_n,
+                                    &acc);
+        CHECK(t >= 0 && t < SNV, "spec pick token %d", t);
+        if (t >= 0 && t < SNV)
+            count[t]++;
+    }
+    for (int i = 0; i < SNV; i++) {
+        double f = (double)count[i] / TRIALS;
+        CHECK(fabs(f - p[i]) < 0.015, "spec token %d: %.3f against %.3f", i,
+              f, p[i]);
+    }
+    CHECK(count[1] > 0 && count[3] > 0,
+          "residual never produced target tokens outside q");
+
+    /* empty q and greedy: equality fallback with the same normal pick */
+    struct janas_sampler *a = janas_sampler_create(SNV);
+    struct janas_sampler *b = janas_sampler_create(SNV);
+    janas_sampler_set(a, &pt, 42);
+    janas_sampler_set(b, &pt, 42);
+    for (int i = 0; i < 20; i++) {
+        int acc = -1;
+        int32_t ta = janas_sampler_pick(a, lg, NULL);
+        int32_t tb = janas_sampler_pick_spec(b, lg, NULL, 3, NULL, NULL, 0,
+                                             &acc);
+        CHECK(ta == tb, "q=0 fallback token %d against %d", tb, ta);
+        CHECK(acc == (tb == 3), "q=0 accepted flag wrong");
+    }
+    struct janas_sample_params cold = {0};
+    janas_sampler_set(a, &cold, 9);
+    janas_sampler_set(b, &cold, 9);
+    int acc = -1;
+    int32_t ta = janas_sampler_pick(a, lg, NULL);
+    int32_t tb =
+        janas_sampler_pick_spec(b, lg, NULL, 0, NULL, NULL, 0, &acc);
+    CHECK(ta == 0 && tb == 0 && acc == (tb == 0),
+          "greedy fallback: %d against %d", tb, ta);
+    janas_sampler_destroy(s);
+    janas_sampler_destroy(a);
+    janas_sampler_destroy(b);
+}
+
 int main(void)
 {
     alarm(60);
@@ -228,6 +355,7 @@ int main(void)
     janas_sampler_destroy(a);
     janas_sampler_destroy(b);
     chain();
+    spec();
     if (failures) {
         printf("test_sample: %d failures\n", failures);
         return 1;

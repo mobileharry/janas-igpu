@@ -6,9 +6,20 @@
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Fork repositories: <https://github.com/mobileharry/janas-igpu> and <https://gitee.com/iamharry/janas-igpu>
-- Current milestone: tag `r29-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: `r27-c3-13g-128k` at `161e5d3`, `r26-c3-13g` at `82c940f`)
+- Current milestone: tag `r35-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: `r29-c3-13g-128k` at `3e813fa`, `r27-c3-13g-128k` at `161e5d3`, `r26-c3-13g` at `82c940f`)
 - Benchmark summary: [BENCHMARKS.md](BENCHMARKS.md)
 - Status: experimental. This fork does not replace the upstream defaults or production configuration; model files and compiled binaries are not included.
+
+## R35 milestone
+
+R35 adds non-zero-sampling-aware MTP drafting behind `JANAS_MTP_SAMPLED=1` (default off keeps the R29 path). The draft head's distribution is tempered to form proposal q, verification uses speculative sampling accept `min(1,p/q)` and residual sampling from `max(p-q,0)` while preserving the target sampling distribution; the planner calibration is isolated for sampled sessions. Temperature 0/greedy prompts keep the old path.
+
+Measured on the test machine (2026-12-22, R35 report):
+
+- Saved 满江红 Web default sampling warm runs (12 runs, clean cache, same-day A/B): 21.13 -> 23.42 tok/s (+10.8%; token-weighted 20.22 -> 23.11, +14.3%); acceptance 64.4% -> 75.1%; tokens/pass 1.854 -> 2.079.
+- 128K temp0 decode plan/code/prose/edit 27.14/34.78/24.17/31.42 tok/s (edit -0.5%, accepted by user); quality 3/3; fixed four prompts 4/4; 110K needle PASS 191.8 tok/s; peak Commit 20.47 GB.
+- 32K default profile decode 27.57/35.09/23.94/33.11 tok/s; quality 3/3; fixed four prompts 4/4; startup Commit 18.08 GB.
+- Release: `D:\Work\llm\releases\janas-igpu-v20261222-r35\` with `JANAS_MTP_SAMPLED=1` in `start-qwen4-c3.bat`; milestone `D:\Work\llm\tools\janas-igpu-v20261222-r35\`.
 
 ## R29 milestone
 
@@ -92,6 +103,7 @@ The fork branch contains the following changes on top of upstream, ending at the
 - Fork `--think-force` server additions were removed during R27 style cleanup; `--think` remains upstream behavior.
 - R28: on-demand commit of 128K host buffers (`seq0.ix_raw`, attention partials), startup Commit 19.86 -> 19.04 GB.
 - R29: single-block GPU tail prefill after a full 2048-token GPU group (`pos0 >= group_max`), 2412-token Web prompt 26.84 -> 22.33 s; short prompts keep the CPU path.
+- R35: opt-in (`JANAS_MTP_SAMPLED=1`) sampled MTP draft proposal with tempered q and exact speculative accept/residual verification, planner calibration isolated for sampled sessions; default off keeps upstream-like R29 behavior.
 
 ## Build and run
 

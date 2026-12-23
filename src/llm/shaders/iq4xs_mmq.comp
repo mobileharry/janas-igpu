@@ -36,13 +36,15 @@ shared BCache sb[BN * KS];
 
 const int IQ4[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
                             1, 13, 25, 38, 53, 69, 89, 113);
+/* the levels in shared memory: a constant array read at a varying index is
+   far slower on some GPUs (iq4xs_mmid.comp) */
+shared uint L16[16];
 
 /* each byte of w (a nibble) through the IQ4_NL table */
 uint iq4(uint w)
 {
-    return (uint(IQ4[w & 15u]) & 0xffu) | ((uint(IQ4[(w >> 8) & 15u]) & 0xffu) << 8) |
-           ((uint(IQ4[(w >> 16) & 15u]) & 0xffu) << 16) |
-           ((uint(IQ4[(w >> 24) & 15u]) & 0xffu) << 24);
+    return L16[w & 15u] | (L16[(w >> 8) & 15u] << 8) |
+           (L16[(w >> 16) & 15u] << 16) | (L16[(w >> 24) & 15u] << 24);
 }
 
 void main()
@@ -51,6 +53,9 @@ void main()
     U1 W = U1(p.w);
     F Y = F(p.y);
     uint id = gl_LocalInvocationID.x;
+    if (id < 16u)
+        L16[id] = uint(IQ4[id]) & 0xffu;
+    barrier();
     uint r0 = gl_WorkGroupID.x * BM, v0 = gl_WorkGroupID.y * BN;
     uint warp = id / WARP, tiw = id % WARP;
     uint tiwr = tiw % (WM / TM), tiwc = tiw / (WM / TM);

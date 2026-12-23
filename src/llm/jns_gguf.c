@@ -41,13 +41,16 @@
 #define MATRIX_ALIGN 256
 #define MAX_PARTS 256
 #define GGUF_MXFP4 39 /* ggml's type numbers */
+#define GGUF_Q6_K 14
 #define GGUF_BF16 30
 #define MXFP4_BLOCK JANAS_MXFP4_BLOCK
 #define Q8_0_BLOCK sizeof(struct janas_block_q8_0)
+#define Q6K_BLOCK sizeof(struct janas_block_q6k)
 #define CHUNK ((size_t)16 << 20)
 
 /* how a resident tensor is written */
-enum { K_COPY, K_ALIAS, K_ROWS, K_UNPERM, K_PANELS, K_BF16, K_MXFP4 };
+enum { K_COPY, K_ALIAS, K_ROWS, K_UNPERM, K_PANELS, K_BF16, K_MXFP4,
+       K_Q6BF16 };
 
 struct gt {
     const struct janas_gguf_tensor *t;
@@ -297,6 +300,21 @@ static int split_fused(struct janas_gg *g, char *err, size_t len)
 }
 
 /* the attention's matrices, which the engine reads quantized */
+/* qwen4exp's stream-mix up matrices: the GPU token path takes them at
+   BF16/Q8_0; Q6_K in a GGUF is dequantized to BF16 on read */
+static int hc_up_matrix(const char *name)
+{
+    static const char *const end[] = {".hc_attn_up.weight",
+                                      ".hc_ffn_up.weight"};
+    size_t n = strlen(name);
+    for (int i = 0; i < 2; i++) {
+        size_t e = strlen(end[i]);
+        if (n > e && !strcmp(name + n - e, end[i]))
+            return 1;
+    }
+    return 0;
+}
+
 static int attn_matrix(const char *name)
 {
     static const char *const end[] = {".attn_q.weight", ".attn_k.weight",
@@ -605,6 +623,15 @@ static int plan_resident(struct janas_gg *g, int cut, uint64_t llama_heads,
             t->new_type = JANAS_Q8_0;
             t->new_bytes = t->t->bytes / MXFP4_BLOCK * Q8_0_BLOCK;
             t->kind = K_MXFP4;
+            continue;
+        }
+        if (t->t->type == GGUF_Q6_K && t->t->n_dims == 2 &&
+            t->t->dims[0] % JANAS_QK == 0 && hc_up_matrix(name) &&
+            t->t->bytes == t->t->dims[0] * t->t->dims[1] / JANAS_QK *
+                                Q6K_BLOCK) {
+            t->new_type = JANAS_Q8_0;
+            t->new_bytes = t->t->dims[0] * t->t->dims[1] / 32 * Q8_0_BLOCK;
+            t->kind = K_Q6BF16;
             continue;
         }
         if (t->t->type == GGUF_BF16 && t->t->n_dims == 2 &&
@@ -1138,6 +1165,34 @@ static int res_bytes(struct janas_gg *g, const struct gt *t, uint64_t a,
             memcpy(dst, rowsb + (a - r0 * t->new_rb), b - a);
         free(rowsb);
         free(tmp);
+        return rc;
+    }
+    case K_Q6BF16: {
+        uint64_t ob = JANAS_QK / 32 * Q8_0_BLOCK; /* bytes a block makes as Q8_0 */
+        uint64_t k0 = a / ob, k1 = (b + ob - 1) / ob;
+        uint64_t per = CHUNK / Q6K_BLOCK;
+        uint8_t *in = malloc(per * Q6K_BLOCK);
+        float *f = malloc(per * JANAS_QK * sizeof(float));
+        uint8_t *qb = malloc(per * ob);
+        int rc = in && f && qb ? 0 : -1;
+        for (uint64_t k = k0; rc == 0 && k < k1; k += per) {
+            uint64_t nb = k1 - k < per ? k1 - k : per;
+            if (pread_all(g, t->part, in, nb * Q6K_BLOCK,
+                          src + k * Q6K_BLOCK) != 0) {
+                rc = -1;
+                break;
+            }
+            janas_q6k_dequantize((const struct janas_block_q6k *)in, f,
+                                 nb * JANAS_QK);
+            janas_q8_0_quantize(f, (struct janas_block_q8_0 *)qb,
+                                nb * JANAS_QK);
+            uint64_t lo = k * ob, hi = (k + nb) * ob;
+            uint64_t x = a > lo ? a : lo, y = b < hi ? b : hi;
+            memcpy(dst + (x - a), qb + (x - lo), y - x);
+        }
+        free(in);
+        free(f);
+        free(qb);
         return rc;
     }
     default: { /* MXFP4 or BF16 to Q8_0, by blocks of 32 values */

@@ -1,39 +1,34 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
-// The fast prompt for a mixture's experts (gpu.c experts_id): every
-// expert of a group in one dispatch, as llama.cpp's mul_mat_id, the
-// workgroup's z the expert. Its weights, activations and outputs come from
-// a table (P.t); an expert gets some 16 of a block's tokens, so the tiles
-// are 64 rows by 16 vectors, each invocation 2 rows by 4. Otherwise as
-// q4k_mmq.comp: groups of 32 staged 4 at a time, scales applied in float,
-// NOT bit for bit with the CPU.
+// Q4_K expert matrices (down): 64 rows by 64 vectors a tile, 256 threads,
+// flat shared arrays; the arithmetic is q4k_mmid's (groups of 32 staged 4
+// at a time, scales in float, not bit for bit with the CPU).
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
 layout(constant_id = 1) const uint SG = 8;
 
-const uint BM = 64u, BN = 16u, KS = 4u, WB = 9u, XB = 20u;
+const uint BM = 64u, BN = 128u, KS = 4u, WB = 9u, XB = 20u, SA = 5u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
 
-// t: the table, 3 uvec4 an expert: (w, x), (y, nv, ys), (p1, p0); then
-// from uvec4 tiles on, one a workgroup's z: (expert, first vector);
-// q2off: bytes from an entry's x to its residual pass, 0 when one pass
 layout(push_constant) uniform P { uvec2 t; uint rows, nb, tiles, ngroups, q2off; } p;
 
-uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
+shared uint saq[BM * KS * SA];
+shared float sad_m[BM * KS];
+shared float sad_n[BM * KS];
+shared int sbq[BN * KS * 8];
+shared float sbd_x[BN * KS];
+shared float sbd_y[BN * KS];
 
-struct ACache { uint qs[4]; vec2 dm; };
-struct BCache { int qs[8]; vec2 ds; };
-shared ACache sa[BM * KS];
-shared BCache sb[BN * KS];
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 void main()
 {
@@ -47,28 +42,27 @@ void main()
     U1 W1 = U1(t0.xy);
     F Y = F(t1.xy);
     uint id = gl_LocalInvocationID.x;
-    uint rq = (id % 32u) * 2u, vq = (id / 32u) * 4u;
-    float sums[8];
-    [[unroll]] for (uint i = 0; i < 8u; i++) sums[i] = 0.0;
+    uint rl = id % 32u, vq = (id / 32u) * 16u;
+    float sums[32];
+    [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;
     uint npass = p.q2off != 0u ? 2u : 1u;
     for (uint pass = 0; pass < npass; pass++) {
-    U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
-    for (uint g0 = 0; g0 < ngroups; g0 += KS) {
-        {
-            uint iqs = id % 4u, rl = id / 4u;
-            [[unroll]] for (uint l = 0; l < BM; l += 32u) {
-                uint r = min(r0 + rl + l, p.rows - 1u);
-                // groups k and k + 1 are the low and high nibbles of the same
-                // words: read once for both (they were read once each)
-                [[unroll]] for (uint k = 0; k < KS; k += 2u) {
-                    uint g = g0 + k, b = g / 8u, j = g % 8u;
+        U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
+        for (uint g0 = 0; g0 < ngroups; g0 += KS) {
+            {
+                uint iqs = id % 4u, rw = id / 4u;
+                uint r = min(r0 + rw, p.rows - 1u);
+                [[unroll]] for (uint kk = 0; kk < KS; kk += 2u) {
+                    uint g = g0 + kk, b = g / 8u, j = g % 8u;
                     uint blk = (r * p.nb + b) * WB;
                     uint wq = blk * 4u + 4u + (j / 2u) * 8u + 2u * iqs;
                     uint w0 = W1.v[wq], w1 = W1.v[wq + 1u];
-                    sa[k * BM + rl + l].qs[iqs] = (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
-                    sa[(k + 1u) * BM + rl + l].qs[iqs] =
-                        ((w0 >> 4) & 0x0f0f0f0fu) | (((w1 >> 4) & 0x0f0f0f0fu) << 4);
+                    saq[((kk * BM + rw) * SA) + iqs] =
+                        (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
+                    saq[(((kk + 1u) * BM + rw) * SA) + iqs] =
+                        ((w0 >> 4) & 0x0f0f0f0fu) |
+                        (((w1 >> 4) & 0x0f0f0f0fu) << 4);
                     if (iqs == 0u) {
                         uvec4 hd = W4.v[blk];
                         vec2 dd = unpackHalf2x16(hd.x);
@@ -80,52 +74,68 @@ void main()
                             int mn = jh < 4u ? int(bitfieldExtract(hd.z, int(8u * jj), 6))
                                              : int(bitfieldExtract(hd.w, int(8u * jj + 4u), 4) |
                                                    (bitfieldExtract(hd.z, int(8u * jj + 6u), 2) << 4));
-                            sa[(k + h) * BM + rl + l].dm = vec2(dd.x * float(sc), dd.y * float(mn));
+                            sad_m[(kk + h) * BM + rw] = dd.x * float(sc);
+                            sad_n[(kk + h) * BM + rw] = dd.y * float(mn);
                         }
                     }
                 }
             }
-        }
-        {
-            uint k = id / 32u, c = (id % 32u) / 2u, iqs = id % 2u;
-            uint v = min(v0 + c, nv - 1u);
-            uint g = g0 + k, b = g / 8u, j = g % 8u;
-            uint xo = (v * p.nb + b) * XB;
-            uvec4 q = X.v[xo + 2u * j + iqs];
-            sb[k * BN + c].qs[4u * iqs] = int(q.x);
-            sb[k * BN + c].qs[4u * iqs + 1u] = int(q.y);
-            sb[k * BN + c].qs[4u * iqs + 2u] = int(q.z);
-            sb[k * BN + c].qs[4u * iqs + 3u] = int(q.w);
-            if (iqs == 0u) {
-                float d8 = uintBitsToFloat(X.v[xo + 18u].x);
-                uvec4 bs = X.v[xo + 16u + j / 4u];
-                uint bw = j % 4u == 0u ? bs.x : j % 4u == 1u ? bs.y : j % 4u == 2u ? bs.z : bs.w;
-                int s = bitfieldExtract(int(bw), 0, 16) + bitfieldExtract(int(bw), 16, 16);
-                sb[k * BN + c].ds = vec2(d8, d8 * float(s));
-            }
-        }
-        barrier();
-        for (uint k = 0; k < KS; k++) {
-            ACache ca[2];
-            [[unroll]] for (uint r = 0; r < 2u; r++)
-                ca[r] = sa[k * BM + rq + r];
-            [[unroll]] for (uint c = 0; c < 4u; c++) {
-                BCache cb = sb[k * BN + vq + c];
-                [[unroll]] for (uint r = 0; r < 2u; r++) {
-                    int q = 0;
-                    [[unroll]] for (uint i = 0; i < 8u; i++)
-                        q += dotPacked4x8EXT(int((ca[r].qs[i / 2u] >> ((i % 2u) * 4u)) & 0x0f0f0f0fu),
-                                             cb.qs[i]);
-                    sums[c * 2u + r] += cb.ds.x * ca[r].dm.x * float(q) - ca[r].dm.y * cb.ds.y;
+            [[unroll]] for (uint it = 0; it < 4u; it++) {
+                uint t = id + it * 256u;
+                uint v = t / 8u, rem = t % 8u, k = rem / 2u, iqs = rem % 2u;
+                uint vv = min(v0 + v, nv - 1u);
+                uint g = g0 + k, b = g / 8u, j = g % 8u;
+                uint xo = (vv * p.nb + b) * XB;
+                uvec4 q = X.v[xo + 2u * j + iqs];
+                uint bi = (k * BN + v) * 8u + 4u * iqs;
+                sbq[bi] = int(q.x);
+                sbq[bi + 1u] = int(q.y);
+                sbq[bi + 2u] = int(q.z);
+                sbq[bi + 3u] = int(q.w);
+                if (iqs == 0u) {
+                    float d8 = uintBitsToFloat(X.v[xo + 18u].x);
+                    uvec4 bs = X.v[xo + 16u + j / 4u];
+                    uint bw = j % 4u == 0u ? bs.x : j % 4u == 1u ? bs.y : j % 4u == 2u ? bs.z : bs.w;
+                    int s = bitfieldExtract(int(bw), 0, 16) + bitfieldExtract(int(bw), 16, 16);
+                    sbd_x[k * BN + v] = d8;
+                    sbd_y[k * BN + v] = d8 * float(s);
                 }
             }
+            barrier();
+            if (v0 + vq < nv) {
+                for (uint k = 0; k < KS; k++) {
+                    uint ca[2][4];
+                    float cm[2], cn[2];
+                    [[unroll]] for (uint r = 0; r < 2u; r++) {
+                        uint a = (k * BM + rl + r * 32u) * SA;
+                        [[unroll]] for (uint i = 0; i < 4u; i++) ca[r][i] = saq[a + i];
+                        cm[r] = sad_m[k * BM + rl + r * 32u];
+                        cn[r] = sad_n[k * BM + rl + r * 32u];
+                    }
+                    [[unroll]] for (uint c = 0; c < 16u; c++) {
+                        uint bo = (k * BN + vq + c) * 8u;
+                        int qb[8];
+                        [[unroll]] for (uint i = 0; i < 8u; i++) qb[i] = sbq[bo + i];
+                        float dsx = sbd_x[k * BN + vq + c];
+                        float dsy = sbd_y[k * BN + vq + c];
+                        [[unroll]] for (uint r = 0; r < 2u; r++) {
+                            int q = 0;
+                            [[unroll]] for (uint i = 0; i < 8u; i++)
+                                q += dotPacked4x8EXT(
+                                    int((ca[r][i / 2u] >> ((i % 2u) * 4u)) &
+                                        0x0f0f0f0fu),
+                                    qb[i]);
+                            sums[c * 2u + r] += dsx * cm[r] * float(q) - cn[r] * dsy;
+                        }
+                    }
+                }
+            }
+            barrier();
         }
-        barrier();
     }
-    }
-    [[unroll]] for (uint c = 0; c < 4u; c++)
+    [[unroll]] for (uint c = 0; c < 16u; c++)
         [[unroll]] for (uint r = 0; r < 2u; r++) {
-            uint row = r0 + rq + r, v = v0 + vq + c;
+            uint row = r0 + rl + r * 32u, v = v0 + vq + c;
             if (row < p.rows && v < nv)
                 Y.v[v * ys + row] = sums[c * 2u + r];
         }

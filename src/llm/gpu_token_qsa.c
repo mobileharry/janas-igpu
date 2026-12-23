@@ -20,6 +20,7 @@
 #include "ix_pool.h"   /* janas_spv_ix_pool */
 #include "ix_prep.h"   /* janas_spv_ix_prep */
 #include "ix_score.h"  /* janas_spv_ix_score */
+#include "ix_score8.h" /* janas_spv_ix_score8 */
 #include "ix_select.h" /* janas_spv_ix_select */
 
 int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
@@ -76,14 +77,21 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
     uint32_t keep = md->ix_top / r;
     struct push_ixs ps = {
-        .nh = nh, .d = d, .r = r, .keep = keep, .nbs = t->ix_nbs, .qs = nh * d};
+        .nh = nh, .d = d, .r = r, .keep = keep, .nbs = t->ix_nbs, .qs = nh * d,
+        .n = n};
     janas_g_push_addr(ps.q, B + t->o_ixq);
     janas_g_push_addr(ps.pool, POOL);
     janas_g_push_addr(ps.sc, B + t->o_ixsc);
     janas_g_push_addr(ps.pos, POS);
-    janas_gt_bind(g, bound, t->p_ixs);
-    janas_gt_push(g, &ps, sizeof(ps));
-    g->vkCmdDispatch(g->cb, (t->ix_nbs + 255) / 256, n, 1);
+    if (t->p_ixs8 && nh <= 4 && nh * d <= 512 && n >= 8) {
+        janas_gt_bind(g, bound, t->p_ixs8);
+        janas_gt_push(g, &ps, sizeof(ps));
+        g->vkCmdDispatch(g->cb, (t->ix_nbs + 63) / 64, (n + 7) / 8, 1);
+    } else {
+        janas_gt_bind(g, bound, t->p_ixs);
+        janas_gt_push(g, &ps, sizeof(ps));
+        g->vkCmdDispatch(g->cb, (t->ix_nbs + 255) / 256, n, 1);
+    }
     janas_g_compute_barrier(g);
     struct push_ixc pc = {
         .r = r, .keep = keep, .nbs = t->ix_nbs, .ls = t->ix_ls};
@@ -105,6 +113,9 @@ int janas_gt_qsa_create(struct janas_gpu *g, struct janas_gpu_tok *t)
                               &t->sm_ixl, &t->p_ixl, 0) != VK_SUCCESS ||
         janas_g_make_pipeline(g, janas_spv_ix_score, sizeof(janas_spv_ix_score),
                               &t->sm_ixs, &t->p_ixs, 0) != VK_SUCCESS ||
+        janas_g_make_pipeline(g, janas_spv_ix_score8,
+                              sizeof(janas_spv_ix_score8), &t->sm_ixs8,
+                              &t->p_ixs8, 0) != VK_SUCCESS ||
         janas_g_make_pipeline(g, janas_spv_ix_select,
                               sizeof(janas_spv_ix_select), &t->sm_ixc,
                               &t->p_ixc, 0) != VK_SUCCESS ||
@@ -115,9 +126,9 @@ int janas_gt_qsa_create(struct janas_gpu *g, struct janas_gpu_tok *t)
 
 void janas_gt_qsa_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
 {
-    VkPipeline p[4] = {t->p_ixp, t->p_ixl, t->p_ixs, t->p_ixc};
-    VkShaderModule s[4] = {t->sm_ixp, t->sm_ixl, t->sm_ixs, t->sm_ixc};
-    for (int i = 0; i < 4; i++) {
+    VkPipeline p[5] = {t->p_ixp, t->p_ixl, t->p_ixs, t->p_ixc, t->p_ixs8};
+    VkShaderModule s[5] = {t->sm_ixp, t->sm_ixl, t->sm_ixs, t->sm_ixc, t->sm_ixs8};
+    for (int i = 0; i < 5; i++) {
         if (p[i])
             g->vkDestroyPipeline(g->dev, p[i], NULL);
         if (s[i])

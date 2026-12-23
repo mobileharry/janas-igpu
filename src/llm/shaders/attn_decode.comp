@@ -33,6 +33,7 @@
 // result to rounding.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
@@ -273,19 +274,19 @@ void main()
             B2 VC2 = B2(p.vc);
             RP VW = RP(p.vc);
             float a[8];
-            for (uint k = 0; k < 8u; k++)
+            [[unroll]] for (uint k = 0; k < 8u; k++)
                 a[k] = 0.0;
             for (uint j = sl_; j < n; j += SH) {
                 uint rb = spos[j] * vrow; /* the row's first byte */
                 uvec2 b2 = VC2.v[(rb + bo) / 8u];
                 vec2 hs = unpackHalf2x16(VW.v[(rb + hd / 2u) / 4u + gi / 2u]);
                 float wj = sc[g * C + j] * (gi % 2u == 0u ? hs.x : hs.y);
-                for (uint k = 0; k < 8u; k++) {
+                [[unroll]] for (uint k = 0; k < 8u; k++) {
                     uint by = (k < 4u ? b2.x : b2.y) >> (8u * (k % 4u));
                     a[k] += wj * float(int((by >> sh) & 15u) - 8);
                 }
             }
-            for (uint k = 0; k < 8u; k++)
+            [[unroll]] for (uint k = 0; k < 8u; k++)
                 sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
         }
     } else if (kv16) {
@@ -296,15 +297,15 @@ void main()
         if (t < U * SH) {
             uint uu = t % U, sl_ = t / U, g = uu / (hd / 8u), d0 = (uu % (hd / 8u)) * 8u;
             float a[8];
-            for (uint k = 0; k < 8u; k++)
+            [[unroll]] for (uint k = 0; k < 8u; k++)
                 a[k] = 0.0;
             for (uint j = sl_; j < n; j += SH) {
                 uvec4 v4 = VC.v[(spos[j] * hd + d0) / 8u];
                 float wj = sc[g * C + j];
-                for (uint k = 0; k < 8u; k++)
+                [[unroll]] for (uint k = 0; k < 8u; k++)
                     a[k] += wj * wide_of(comp(v4, k / 2u), k % 2u);
             }
-            for (uint k = 0; k < 8u; k++)
+            [[unroll]] for (uint k = 0; k < 8u; k++)
                 sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
         }
     } else if (G <= 4u && n > 64u) {
@@ -342,10 +343,10 @@ void main()
             for (uint j = sl_; j < n; j += SH) {
                 uvec4 v4 = VC.v[(spos[j] * hd + d0) / 16u];
                 float wj = sc[g * C + j];
-                for (uint k = 0; k < 16u; k++)
+                [[unroll]] for (uint k = 0; k < 16u; k++)
                     a[k] += wj * float(byte_of(comp(v4, k / 4u), k % 4u));
             }
-            for (uint k = 0; k < 16u; k++)
+            [[unroll]] for (uint k = 0; k < 16u; k++)
                 sq[sl_ * G * hd + g * hd + d0 + k] = a[k];
         }
     }

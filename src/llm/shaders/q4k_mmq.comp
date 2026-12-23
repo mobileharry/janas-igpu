@@ -70,9 +70,11 @@ void main()
                     uint blk = (r * p.nb + b) * WB;
                     uint wq = blk * 4u + 4u + (j / 2u) * 8u + 2u * iqs;
                     uint w0 = W1.v[wq], w1 = W1.v[wq + 1u];
-                    sa[k * BM + rl + l].qs[iqs] = (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
+                    sa[k * BM + rl + l].qs[iqs] =
+                        (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
                     sa[(k + 1u) * BM + rl + l].qs[iqs] =
-                        ((w0 >> 4) & 0x0f0f0f0fu) | (((w1 >> 4) & 0x0f0f0f0fu) << 4);
+                        ((w0 >> 4) & 0x0f0f0f0fu) |
+                        (((w1 >> 4) & 0x0f0f0f0fu) << 4);
                     if (iqs == 0u) {
                         uvec4 hd = W4.v[blk];
                         vec2 dd = unpackHalf2x16(hd.x);
@@ -122,8 +124,10 @@ void main()
                     [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                         int q = 0;
                         [[unroll]] for (uint i = 0; i < 8u; i++)
-                            q += dotPacked4x8EXT(int((ca[cr].qs[i / 2u] >> ((i % 2u) * 4u)) & 0x0f0f0f0fu),
-                                                 cb.qs[i]);
+                            q += dotPacked4x8EXT(
+                                int((ca[cr].qs[i / 2u] >> ((i % 2u) * 4u)) &
+                                    0x0f0f0f0fu),
+                                cb.qs[i]);
                         sums[(wsic * TN + cc) * TM + cr] +=
                             cb.ds.x * ca[cr].dm.x * float(q) - ca[cr].dm.y * cb.ds.y;
                     }

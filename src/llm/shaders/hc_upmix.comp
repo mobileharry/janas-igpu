@@ -1,0 +1,180 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// qwen4exp's mix, its up projection and gated mean in one pass (after
+// inferzero's hc_upmix): the up matrix's Q8_0 rows against the rank-256
+// activation in q32 blocks, each stream's gate kept in registers and
+// multiplied by its stream's normalized value into the mean, into out.
+// The mean is not written through an [n][hc * d] gate buffer, and with
+// mode bit 0 the normalized streams are not stored either: the residual
+// (already combined by hc_norm) is scaled by the 1 / rms hc_norm wrote and
+// the norm's weights here.
+// Fixed shape: dm 2048, hc 4, rank 256 (the caller checks).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 128) in;
+
+const uint DM = 2048u, HC = 4u, COLS = 16u, TOKS = 32u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO { float v[]; };
+
+// w: up Q8_0 weights [HC * DM rows][8 blocks of 34 bytes]
+// x: rank-256 activation in q32 (one 320-byte block a token)
+// res, xn: [n][hc][dm] floats; rinv: [n][hc]; nw: [hc][dm]; out: [n][dm]
+layout(push_constant) uniform P {
+    uvec2 w, x, res, rinv, xn, nw, out_;
+    uint n, dm, hc, mode;
+} p;
+
+shared uint sw[HC * 8u * 8u * COLS];
+shared float swd[HC * 8u * COLS];
+shared uint sa[TOKS * 8u * 8u];
+shared float sda[TOKS * 8u];
+shared float sri[TOKS * HC];
+
+#define hword(W, off, i)                                                       \
+    (((off) & 2u) != 0u                                                        \
+         ? ((W).v[((off) >> 2) + (i)] >> 16) | ((W).v[((off) >> 2) + (i) + 1u] << 16) \
+         : (W).v[((off) >> 2) + (i)])
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint c0 = gl_WorkGroupID.x * COLS;
+    uint col = tid & 15u, tgp = tid >> 4;
+    uint ig = c0 + col;
+    U1 W = U1(p.w);
+    /* weights: one Q8_0 block is a row's group of 32 values */
+    for (uint k = tid; k < HC * 8u * 8u * COLS; k += 128u) {
+        uint word = k & 7u, colw = (k >> 3) & 15u, rem = k >> 7;
+        uint g = rem & 7u, c = rem >> 3;
+        uint row = c * DM + c0 + colw;
+        uint off = (row * 8u + g) * 34u + 2u;
+        sw[((c * 8u + g) * 8u + word) * COLS + colw] = hword(W, off, word);
+    }
+    for (uint k = tid; k < HC * 8u * COLS; k += 128u) {
+        uint colw = k & 15u, rem = k >> 4;
+        uint g = rem & 7u, c = rem >> 3;
+        uint row = c * DM + c0 + colw;
+        uint off = (row * 8u + g) * 34u;
+        uint low = hword(W, off, 0u) & 0xffffu;
+        swd[(c * 8u + g) * COLS + colw] = unpackHalf2x16(low).x;
+    }
+    barrier();
+    U4 X = U4(p.x);
+    F RES = F(p.res), RINV = F(p.rinv), XN = F(p.xn), NW = F(p.nw);
+    FO O = FO(p.out_);
+    bool resmode = (p.mode & 1u) != 0u;
+    float nw0 = 0.0, nw1 = 0.0, nw2 = 0.0, nw3 = 0.0;
+    if (resmode) {
+        nw0 = NW.v[ig];
+        nw1 = NW.v[p.dm + ig];
+        nw2 = NW.v[2u * p.dm + ig];
+        nw3 = NW.v[3u * p.dm + ig];
+    }
+    for (uint t0 = 0; t0 < p.n; t0 += TOKS) {
+        /* the batch's activations: 32 q32 blocks, one a token */
+        [[unroll]] for (uint q = 0; q < 4u; q++) {
+            uint idx = tid + q * 128u;
+            uint tok = idx >> 4, uq = idx & 15u;
+            uint tg = t0 + tok;
+            uvec4 v = uvec4(0u);
+            if (tg < p.n)
+                v = X.v[tg * 20u + uq];
+            uint base = tok * 64u + uq * 4u;
+            sa[base] = v.x;
+            sa[base + 1u] = v.y;
+            sa[base + 2u] = v.z;
+            sa[base + 3u] = v.w;
+        }
+        if (tid < 64u) {
+            uint tok = tid >> 1, hd2 = tid & 1u;
+            uint tg = t0 + tok;
+            uvec4 dq = uvec4(0u);
+            if (tg < p.n)
+                dq = X.v[tg * 20u + 18u + hd2];
+            uint b = tok * 8u + hd2 * 4u;
+            sda[b] = uintBitsToFloat(dq.x);
+            sda[b + 1u] = uintBitsToFloat(dq.y);
+            sda[b + 2u] = uintBitsToFloat(dq.z);
+            sda[b + 3u] = uintBitsToFloat(dq.w);
+        }
+        {
+            uint tok = tid >> 2, cc = tid & 3u;
+            uint tg = t0 + tok;
+            float rv = 0.0;
+            if (resmode && tg < p.n)
+                rv = RINV.v[tg * p.hc + cc];
+            sri[tid] = rv;
+        }
+        barrier();
+        float gate[4][4];
+        [[unroll]] for (uint k = 0; k < 4u; k++)
+            [[unroll]] for (uint c = 0; c < 4u; c++)
+                gate[k][c] = 0.0;
+        for (uint g = 0; g < 8u; g++) {
+            int acc[4][4];
+            [[unroll]] for (uint k = 0; k < 4u; k++)
+                [[unroll]] for (uint c = 0; c < 4u; c++)
+                    acc[k][c] = 0;
+            [[unroll]] for (uint w = 0; w < 8u; w++) {
+                uint w0 = sw[((0u * 8u + g) * 8u + w) * COLS + col];
+                uint w1 = sw[((1u * 8u + g) * 8u + w) * COLS + col];
+                uint w2 = sw[((2u * 8u + g) * 8u + w) * COLS + col];
+                uint w3 = sw[((3u * 8u + g) * 8u + w) * COLS + col];
+                [[unroll]] for (uint k = 0; k < 4u; k++) {
+                    uint tok = tgp * 4u + k;
+                    int xv = int(sa[tok * 64u + g * 8u + w]);
+                    acc[k][0] += dotPacked4x8EXT(int(w0), xv);
+                    acc[k][1] += dotPacked4x8EXT(int(w1), xv);
+                    acc[k][2] += dotPacked4x8EXT(int(w2), xv);
+                    acc[k][3] += dotPacked4x8EXT(int(w3), xv);
+                }
+            }
+            [[unroll]] for (uint k = 0; k < 4u; k++) {
+                uint tok = tgp * 4u + k;
+                float xd = sda[tok * 8u + g];
+                [[unroll]] for (uint c = 0; c < 4u; c++)
+                    gate[k][c] += swd[(c * 8u + g) * COLS + col] * xd *
+                                  float(acc[k][c]);
+            }
+        }
+        [[unroll]] for (uint k = 0; k < 4u; k++) {
+            uint tok = tgp * 4u + k;
+            uint tg = t0 + tok;
+            if (tg < p.n) {
+                uint bo = (tg * p.hc) * p.dm + ig;
+                float xv0, xv1, xv2, xv3;
+                if (resmode) {
+                    uint ri = tok * p.hc;
+                    precise float r0 = RES.v[bo] * sri[ri];
+                    xv0 = r0 * nw0;
+                    precise float r1 = RES.v[bo + p.dm] * sri[ri + 1u];
+                    xv1 = r1 * nw1;
+                    precise float r2 = RES.v[bo + 2u * p.dm] * sri[ri + 2u];
+                    xv2 = r2 * nw2;
+                    precise float r3 = RES.v[bo + 3u * p.dm] * sri[ri + 3u];
+                    xv3 = r3 * nw3;
+                } else {
+                    xv0 = XN.v[bo];
+                    xv1 = XN.v[bo + p.dm];
+                    xv2 = XN.v[bo + 2u * p.dm];
+                    xv3 = XN.v[bo + 3u * p.dm];
+                }
+                float s = 0.0;
+                s += xv0 / (1.0 + exp(-gate[k][0]));
+                s += xv1 / (1.0 + exp(-gate[k][1]));
+                s += xv2 / (1.0 + exp(-gate[k][2]));
+                s += xv3 / (1.0 + exp(-gate[k][3]));
+                O.v[tg * p.dm + ig] = s / float(HC);
+            }
+        }
+        barrier();
+    }
+}

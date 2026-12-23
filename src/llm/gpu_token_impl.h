@@ -67,7 +67,8 @@ struct push_am {
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
     uint32_t mixed[2], out[2], w[2], state[2], pos[2], log[2];
-    uint32_t cc, d, hs, so, n;
+    uint32_t cc, d, hs, so, n, nkh;
+    float eps;
 };
 struct push_gcst {
     uint32_t mixed[2], state[2], pos[2], log[2];
@@ -128,6 +129,11 @@ struct push_pl { /* moe_plan.comp; offsets in bytes from b */
     uint32_t at[2], b[2];
     uint32_t pe, gt, inv, t1, t2, ind, xg, egu, eh, dout;
     uint32_t n, k, ne, nbd, nbf, ep, dm, eff, s1, s2, tiles1, tiles2;
+    uint32_t w8[2], w8on;
+};
+struct push_w8d { /* iq4xs_w8_decode.comp */
+    uint32_t at[2], wg[2], wu[2];
+    uint32_t e0, rows, cols;
 };
 struct push_id {
     uint32_t t[2];
@@ -141,9 +147,14 @@ struct push_sm {
 };
 /* qwen4exp's mixes and n-gram embeddings (hc_*.comp, ng_*.comp) */
 struct push_hn {
-    uint32_t res[2], w[2], xn[2], xb[2], q32[2];
+    uint32_t res[2], w[2], xn[2], xb[2], q32[2], out[2], inj[2], rinv[2];
     uint32_t d, hc;
     float eps;
+    uint32_t add, noxn;
+};
+struct push_hup {
+    uint32_t w[2], x[2], res[2], rinv[2], xn[2], nw[2], out[2];
+    uint32_t n, dm, hc, mode;
 };
 struct push_ha {
     uint32_t x[2], xb[2];
@@ -185,7 +196,7 @@ struct push_ixl {
 };
 struct push_ixs {
     uint32_t q[2], pool[2], sc[2], pos[2];
-    uint32_t nh, d, r, keep, nbs, qs;
+    uint32_t nh, d, r, keep, nbs, qs, n;
 };
 struct push_ixc {
     uint32_t sc[2], list[2], pos[2];
@@ -297,7 +308,7 @@ enum {
     PH_HDM,
     PH_N
 };
-#define MAX_TS 1024
+#define MAX_TS 8192
 
 struct janas_gpu_tok {
     /* its own command buffers, one per number of tokens n (1 .. nb) and
@@ -311,6 +322,10 @@ struct janas_gpu_tok {
     uint32_t cb_nch[TOK_MAX_BLOCK + 1][3]
                    [2];    /* the runs each was recorded for */
     int prof;              /* timestamps in the commands being recorded */
+    int moe_joined;        /* experts of each layer across the group's blocks */
+    int join_rec;          /* recording a joined group's segments */
+    int w8_on;             /* joined stage's plan/experts on the W8 layout */
+    uint64_t w8_base, w8_at;
     VkQueryPool qp;        /* timestamps, if profiling */
     uint32_t n_ts;         /* written this token */
     uint8_t ph_of[MAX_TS]; /* the phase each timestamp closes */
@@ -405,6 +420,7 @@ struct janas_gpu_tok {
     struct stage stash;
     size_t stash_per;
     uint32_t stash_len;
+    size_t jb; /* the scratch starts after the buffer's constants */
     /* ... and the submissions of the shapes a group's blocks have that
        seg_cb, recorded for one number of runs a shape, does not hold:
        each shape's for its runs, the oldest given up first */
@@ -482,9 +498,10 @@ struct janas_gpu_tok {
        the n-gram layer's key products, values, the embeddings at bf16 and
        the gated values; their shaders (gpu_token_hc.c) */
     size_t o_res, o_hxn, o_hxb, o_lo, o_lob, o_hg, o_inj, o_hmean, o_ngk, o_ngv,
-        o_ngeb, o_nggv, o_ngemb, o_ngw;
-    VkShaderModule sm_hn, sm_ha, sm_hm, sm_hcb, sm_ngg, sm_ngc, sm_inj;
-    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc, p_inj;
+        o_ngeb, o_nggv, o_ngemb, o_ngw, o_hrinv;
+    VkShaderModule sm_hn, sm_ha, sm_hm, sm_hcb, sm_ngg, sm_ngc, sm_inj,
+        sm_hup;
+    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc, p_inj, p_hup;
     /* qwen4exp's indexer: the block's queries and keys, the cos and sin of
        the tokens' positions and the blocks' (the caller's), the scores of
        every block for each token (nbs a token), the positions each attends
@@ -492,8 +509,8 @@ struct janas_gpu_tok {
        (gpu_token_qsa.c) */
     size_t o_ixq, o_ixk, o_ixrope, o_ixsc, o_ixlist;
     uint32_t ix_nbs, ix_ls, ix_runs;
-    VkShaderModule sm_ixp, sm_ixl, sm_ixs, sm_ixc;
-    VkPipeline p_ixp, p_ixl, p_ixs, p_ixc;
+    VkShaderModule sm_ixp, sm_ixl, sm_ixs, sm_ixc, sm_ixs8;
+    VkPipeline p_ixp, p_ixl, p_ixs, p_ixc, p_ixs8;
 };
 
 /* A recurrent layer's parameters copied into buf: beta then alpha (2 nv x
@@ -605,7 +622,8 @@ int janas_gt_rec_ffn(struct janas_gpu *g, struct janas_gpu_tok *t,
 void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                          const struct janas_gpu_tok_model *md,
                          const struct janas_gpu_tok_layer *ly, int k,
-                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n);
+                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n,
+                         VkDeviceAddress add_out);
 void janas_gt_rec_hc_combine(struct janas_gpu *g, struct janas_gpu_tok *t,
                              const struct janas_gpu_tok_model *md,
                              VkPipeline *bound, VkDeviceAddress out, int init,

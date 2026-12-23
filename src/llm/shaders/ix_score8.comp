@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// qwen4exp's indexer scores, eight token rows at a time (after inferzero's
+// qsa_score_rt): each pooled block's key is read once for the eight rows
+// (ix_score.comp reads it once per row). A workgroup 64 threads, a thread
+// a block; the eight rows' queries in shared memory. The arithmetic is
+// ix_score.comp's exactly: per head the four-wide products in ascending
+// order, relu, the heads summed in order. Only for nh <= 4 and nh * d <=
+// 512 (gpu_token_qsa.c); other shapes keep ix_score.comp.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer R4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU { uint v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 q, pool, sc, pos;
+    uint nh, d, r, keep, nbs, qs, n;
+} p;
+
+shared vec4 sq[8 * 128];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x, j0 = gl_WorkGroupID.y * 8u;
+    uint pos0 = RU(p.pos).v[0];
+    uint maxb = (pos0 + p.n) / p.r;
+    if (gl_WorkGroupID.x * 64u >= maxb || maxb <= p.keep)
+        return;
+    uint d4 = p.d / 4u, qrow = p.nh * d4;
+    R4 Q = R4(p.q);
+    for (uint k = t; k < 8u * qrow; k += 64u) {
+        uint rr = k / qrow, qq = k % qrow, j = j0 + rr;
+        sq[k] = j < p.n ? Q.v[(j * p.qs) / 4u + qq] : vec4(0.0);
+    }
+    barrier();
+    uint b = gl_WorkGroupID.x * 64u + t;
+    if (b >= maxb)
+        return;
+    float e0[8], e1[8], e2[8], e3[8];
+    [[unroll]] for (uint r = 0; r < 8u; r++) {
+        e0[r] = 0.0;
+        e1[r] = 0.0;
+        e2[r] = 0.0;
+        e3[r] = 0.0;
+    }
+    R4 K = R4(p.pool);
+    for (uint k = 0; k < d4; k++) {
+        vec4 kv = K.v[b * d4 + k];
+        [[unroll]] for (uint r = 0; r < 8u; r++) {
+            uint qo = r * qrow + k;
+            e0[r] += dot(sq[qo], kv);
+            if (p.nh > 1u)
+                e1[r] += dot(sq[qo + d4], kv);
+            if (p.nh > 2u)
+                e2[r] += dot(sq[qo + 2u * d4], kv);
+            if (p.nh > 3u)
+                e3[r] += dot(sq[qo + 3u * d4], kv);
+        }
+    }
+    W S = W(p.sc);
+    [[unroll]] for (uint rr = 0; rr < 8u; rr++) {
+        uint j = j0 + rr;
+        if (j >= p.n)
+            break;
+        uint blocks = (pos0 + j + 1u) / p.r;
+        if (b >= blocks)
+            continue;
+        float sum = max(e0[rr], 0.0);
+        if (p.nh > 1u)
+            sum += max(e1[rr], 0.0);
+        if (p.nh > 2u)
+            sum += max(e2[rr], 0.0);
+        if (p.nh > 3u)
+            sum += max(e3[rr], 0.0);
+        S.v[j * p.nbs + b] = sum;
+    }
+}

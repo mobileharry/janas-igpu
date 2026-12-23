@@ -71,21 +71,33 @@ void main()
         hist[t] = 0u;
         barrier();
         uint prefix = sel[0];
+        /* a thread's equal bins counted in a register and added once a run
+           (the scores' top byte falls in one or two bins; inferzero's
+           ARC_QSA_SCAN: a few hundred atomics a pass instead of one a block) */
+        uint rb = 256u, rn = 0u;
         for (uint b = t; b < blocks; b += 256u) {
             uint u = floatBitsToUint(S.v[so + b]);
-            if ((u & mask) == prefix)
-                atomicAdd(hist[(u >> uint(shift)) & 255u], 1u);
-        }
-        barrier();
-        if (t == 0u) {
-            uint k = sel[1], bin = 255u;
-            for (;; bin--) {
-                if (k <= hist[bin] || bin == 0u)
-                    break;
-                k -= hist[bin];
+            if ((u & mask) != prefix)
+                continue;
+            uint bin = (u >> uint(shift)) & 255u;
+            if (bin != rb) {
+                if (rn != 0u)
+                    atomicAdd(hist[rb], rn);
+                rb = bin;
+                rn = 0u;
             }
-            sel[0] = prefix | (bin << uint(shift));
-            sel[1] = k;
+            ++rn;
+        }
+        if (rn != 0u)
+            atomicAdd(hist[rb], rn);
+        barrier();
+        /* the bin found by a scan over the 256 bins from the top */
+        uint hc = hist[255u - t], htot;
+        uint k = sel[1];
+        uint ae = scan(t, hc, htot);
+        if (ae < k && (ae + hc >= k || t == 255u)) {
+            sel[0] = prefix | ((255u - t) << uint(shift));
+            sel[1] = k - ae;
         }
         mask |= 255u << uint(shift);
         barrier();

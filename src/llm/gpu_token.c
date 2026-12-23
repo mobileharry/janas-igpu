@@ -196,7 +196,8 @@ static const char *check_ffn(const struct janas_gpu *g,
     /* Q2_0 (qwen4exp's): b32_mmid.comp, rows of 640 too */
     int q20 = g->pipe_idb[2] != VK_NULL_HANDLE;
     if (!(gt == JANAS_Q4_K || (gt == JANAS_MXFP4 && g->pipe_idmx) ||
-          (gt == JANAS_Q3_K && g->pipe_id3) || (gt == JANAS_Q2_0 && q20)) ||
+          (gt == JANAS_Q3_K && g->pipe_id3) || (gt == JANAS_Q2_0 && q20) ||
+          (gt == JANAS_IQ4_XS && g->pipe_iqm[N_IQK + 1])) ||
         ly->up.type != gt ||
         !(dt == JANAS_Q4_K || dt == JANAS_Q6_K || dt == JANAS_Q6_K_P ||
           (dt == JANAS_MXFP4 && g->pipe_idmx) ||
@@ -286,7 +287,11 @@ static int check_hc(const struct janas_gpu *g,
     if (md->ng_layer < md->n_layer) {
         const struct janas_gpu_tok_layer *ly = &md->layers[md->ng_layer];
         if (!md->ng_emb || md->ng_kernel == 0 || md->ng_kernel > 8 ||
-            !janas_gpu_can(g, &ly->ng_key) ||
+            (ly->ng_key.type == 30
+                 ? (!g->pipe_dm[1] ||
+                    !janas_gt_addr_of(g, ly->ng_key.w,
+                                      (size_t)hd * md->dm * 2))
+                 : !janas_gpu_can(g, &ly->ng_key)) ||
             (ly->ng_value_q.rows
                  ? !janas_gpu_can(g, &ly->ng_value_q)
                  : !janas_gt_addr_of(g, ly->ng_value,
@@ -294,8 +299,23 @@ static int check_hc(const struct janas_gpu *g,
             !janas_gt_addr_of(g, ly->ng_nk, hd * 4) ||
             !janas_gt_addr_of(g, ly->ng_nq, hd * 4) ||
             !janas_gt_addr_of(g, ly->ng_nc, hd * 4) || !ly->ng_conv ||
-            !janas_gt_addr_of(g, md->ng_hist, md->ng_cap * hd * 4))
+            !janas_gt_addr_of(g, md->ng_hist, md->ng_cap * hd * 4)) {
+            if (getenv("JANAS_GPU_VERBOSE"))
+                fprintf(stderr,
+                        "ng check: emb=%p kern=%u keycan=%d valq=%zu "
+                        "valaddr=%d nk=%d nq=%d nc=%d conv=%p hist=%d\n",
+                        (void *)md->ng_emb, md->ng_kernel,
+                        janas_gpu_can(g, &ly->ng_key), ly->ng_value_q.rows,
+                        janas_gt_addr_of(g, ly->ng_value,
+                                         (size_t)md->dm * md->dm * 2) != 0,
+                        janas_gt_addr_of(g, ly->ng_nk, hd * 4) != 0,
+                        janas_gt_addr_of(g, ly->ng_nq, hd * 4) != 0,
+                        janas_gt_addr_of(g, ly->ng_nc, hd * 4) != 0,
+                        (const void *)ly->ng_conv,
+                        janas_gt_addr_of(g, md->ng_hist,
+                                         (size_t)md->ng_cap * hd * 4) != 0);
             return fail(err, len, "n-gram embeddings out of the GPU's reach");
+        }
     }
     /* the sparse attention's indexer: its queries in the score shader's
        shared memory, a head's width a workgroup's, the positions of a
@@ -526,7 +546,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     }
     uint32_t qd = md->n_head * md->hd, kvd = md->n_kv * md->hd;
     size_t big = md->dm > qd ? md->dm : qd;
-    size_t at = 0;
+    size_t at = 256; /* no buffer at offset zero */
     /* the attention's runs: per token, query head and run, hd sums, m and
        l; as many tokens a block as they leave room for */
     /* laid out for the runs the positions reached so far have, not for
@@ -568,6 +588,36 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     t->ffp = (md->ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->two_pass = 0;
+    /* the constants the passes read (the router and recurrent layers'
+       parameters, the n-gram embeddings' convolution) first, so the joined
+       group's workspace can reuse every scratch range after them */
+    uint32_t par_n = md->n_layer + (md->has_mtp ? 1u : 0u);
+    if (md->hc && md->ng_layer < md->n_layer)
+        t->o_ngw = take(&at, (size_t)md->hc * md->dm * md->ng_kernel * 4);
+    if (md->n_rec || md->n_expert) {
+        t->par = calloc((size_t)par_n * PAR_N, sizeof(size_t));
+        if (!t->par) {
+            fail(err, err_len, "out of memory");
+            janas_gpu_tok_destroy(g, t);
+            return NULL;
+        }
+        for (uint32_t l = 0; l < md->n_layer; l++) {
+            size_t *pr = t->par + (size_t)l * PAR_N;
+            if (md->n_expert)
+                pr[PAR_R] = take(&at, (size_t)(md->n_expert + 1) * md->dm * 4);
+            if (!md->layers[l].rec)
+                continue;
+            pr[PAR_BA] = take(&at, 2 * (size_t)md->nv * md->dm * 4);
+            pr[PAR_CONV] = take(&at, (size_t)md->d_conv * md->conv_ch * 4);
+            pr[PAR_DT] = take(&at, md->nv * 4);
+            pr[PAR_A] = take(&at, md->nv * 4);
+            pr[PAR_NORM] = take(&at, md->ds * 4);
+        }
+        if (md->has_mtp && md->n_expert)
+            t->par[(size_t)md->n_layer * PAR_N + PAR_R] =
+                take(&at, (size_t)(md->n_expert + 1) * md->dm * 4);
+    }
+    t->jb = at;
     t->o_x = take(&at, nb * md->dm * 4);
     t->o_x1 = md->hc ? 0 : take(&at, nb * md->dm * 4); /* the other buffer */
     t->o_q256 = take(&at, nb * big / JANAS_QK * 320);
@@ -637,6 +687,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         t->o_lob = take(&at, nb * r * 4);
         t->o_hg = take(&at, nb * hd * 4);
         t->o_inj = take(&at, nb * md->hc * 4);
+        t->o_hrinv = take(&at, nb * md->hc * 4);
         t->o_hmean = 0;
         if (md->ix_heads) {
             uint32_t d = md->ix_dim, r = md->ix_ratio;
@@ -655,7 +706,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->o_ngeb = take(&at, nb * md->dm * 4);
             t->o_nggv = take(&at, nb * hd * 4);
             t->o_ngemb = take(&at, nb * md->dm * 4);
-            t->o_ngw = take(&at, hd * md->ng_kernel * 4);
         }
     }
     if (md->gated_q)
@@ -766,29 +816,10 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             }
         }
     }
-    uint32_t par_n = md->n_layer + (md->has_mtp ? 1u : 0u);
-    if (md->n_rec || ne) {
-        t->par = calloc((size_t)par_n * PAR_N, sizeof(size_t));
-        if (!t->par || (ne && (!t->cnt || !t->fill || !t->ids || !t->slots))) {
-            fail(err, err_len, "out of memory");
-            janas_gpu_tok_destroy(g, t);
-            return NULL;
-        }
-        for (uint32_t l = 0; l < md->n_layer; l++) {
-            size_t *pr = t->par + (size_t)l * PAR_N;
-            if (ne)
-                pr[PAR_R] = take(&at, (size_t)(ne + 1) * md->dm * 4);
-            if (!md->layers[l].rec)
-                continue;
-            pr[PAR_BA] = take(&at, 2 * (size_t)md->nv * md->dm * 4);
-            pr[PAR_CONV] = take(&at, (size_t)md->d_conv * md->conv_ch * 4);
-            pr[PAR_DT] = take(&at, md->nv * 4);
-            pr[PAR_A] = take(&at, md->nv * 4);
-            pr[PAR_NORM] = take(&at, md->ds * 4);
-        }
-        if (md->has_mtp && ne)
-            t->par[(size_t)md->n_layer * PAR_N + PAR_R] =
-                take(&at, (size_t)(ne + 1) * md->dm * 4);
+    if (ne && (!t->cnt || !t->fill || !t->ids || !t->slots)) {
+        fail(err, err_len, "out of memory");
+        janas_gpu_tok_destroy(g, t);
+        return NULL;
     }
     /* cached for the host (the logits are read on the CPU: 2.5 ms a token
        from uncached memory on the development laptop), flushed and
@@ -1197,23 +1228,28 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         const struct janas_gpu_tok_layer *ly = &layers[l];
         if (seg >= 0 && seg != (int)l)
             continue;
+        VkDeviceAddress mix_add = 0;
         if (l == 0) {
             if (!md->streams_in)
                 janas_gt_rec_hc_combine(g, t, md, bound, B + t->o_x, 1, n);
         } else {
-            if (t->layer_plan && seg > 0 && part != 2)
-                janas_gt_rec_plan(g, t, md, l - 1, bound, n);
-            janas_gt_rec_experts(g, t, md, &layers[l - 1], bound, YD, n, part);
+            int skip = t->moe_joined && t->join_rec;
+            if (!skip) {
+                if (t->layer_plan && seg > 0 && part != 2)
+                    janas_gt_rec_plan(g, t, md, l - 1, bound, n);
+                janas_gt_rec_experts(g, t, md, &layers[l - 1], bound, YD, n,
+                                     part);
+            }
             if (part == 1)
                 return 1;
-            janas_gt_rec_hc_combine(g, t, md, bound, YD, 0, n);
+            mix_add = YD;
         }
         if (l == md->ng_layer && janas_gt_rec_ng(g, t, md, ly, bound, n) != 0) {
             if (getenv("JANAS_GPU_VERBOSE"))
                 fprintf(stderr, "gpu record_hc: ng failed l=%u\n", l);
             return -1;
         }
-        janas_gt_rec_hc_mix(g, t, md, ly, 0, bound, XNF, n);
+        janas_gt_rec_hc_mix(g, t, md, ly, 0, bound, XNF, n, mix_add);
         janas_gt_stamp(g, t, PH_NORM);
         if (ly->rec) {
             if (janas_gt_rec_gdn(g, t, md, ly, l, bound, YWO, n) != 0)
@@ -1256,8 +1292,7 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
         if (t->stop_after_attn)
             return 0;
-        janas_gt_rec_hc_combine(g, t, md, bound, YWO, 0, n);
-        janas_gt_rec_hc_mix(g, t, md, ly, 1, bound, XNF, n);
+        janas_gt_rec_hc_mix(g, t, md, ly, 1, bound, XNF, n, YWO);
         janas_gt_stamp(g, t, PH_NORM);
         if (janas_gt_rec_router(g, t, md, ly, md->par_base + l, bound, n) != 0) {
             if (getenv("JANAS_GPU_VERBOSE"))
@@ -1266,17 +1301,23 @@ static int record_hc(struct janas_gpu *g, struct janas_gpu_tok *t,
         }
     }
     if (seg < 0 || seg == (int)nl) {
-        if (t->layer_plan && seg == (int)nl && part != 2)
-            janas_gt_rec_plan(g, t, md, nl - 1, bound, n);
-        janas_gt_rec_experts(g, t, md, &layers[nl - 1], bound, YD, n, part);
+        int skip = t->moe_joined && t->join_rec;
+        if (!skip) {
+            if (t->layer_plan && seg == (int)nl && part != 2)
+                janas_gt_rec_plan(g, t, md, nl - 1, bound, n);
+            janas_gt_rec_experts(g, t, md, &layers[nl - 1], bound, YD, n,
+                                 part);
+        }
         if (part == 1)
             return 1;
-        janas_gt_rec_hc_combine(g, t, md, bound, YD, 0, n);
+        int fuse_end = first < n && !md->cpu_head;
+        if (!fuse_end)
+            janas_gt_rec_hc_combine(g, t, md, bound, YD, 0, n);
         /* the streams themselves are the hidden states (an MTP block's
            input): run copies them from o_res */
         (void)hid;
-        if (first < n && !md->cpu_head) {
-            janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n);
+        if (fuse_end) {
+            janas_gt_rec_hc_mix(g, t, md, NULL, 2, bound, XNF, n, YD);
             if (janas_gt_rec_product(g, t, bound, output,
                                      (size_t)first * (md->dm / JANAS_QK) * 320,
                                      B + t->o_logits, n - first, 0) != 0)
@@ -1331,7 +1372,8 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
        recorded one after the other the first time a block runs, their
        timestamps one series */
     t->prof = 1;
-    if (t->qp && seg <= 0) {
+    int gp = getenv("JANAS_GPU_GROUP_PROFILE") != NULL;
+    if (t->qp && seg <= 0 && !gp) {
         t->n_ts = 0;
         g->vkCmdResetQueryPool(g->cb, t->qp, 0, MAX_TS);
         janas_gt_stamp(g, t, PH_N); /* the start */
@@ -1906,7 +1948,8 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
        the host's memory (the indexer's keys stay what the GPU writes),
        not Gemma 4's tables, the rotated basis or the profile's timestamps */
     if (!t || g->busy || g->broken || !md->n_expert || md->ple_dim ||
-        md->n_rot_swa || md->hd_block || t->qp || nbk < 1 ||
+        md->n_rot_swa || md->hd_block ||
+        (t->qp && !getenv("JANAS_GPU_GROUP_PROFILE")) || nbk < 1 ||
         (nbk == 1 && pos && pos[0] == 0) ||
         nbk > JANAS_GT_GROUP_MAX ||
         ((md->hc || md->ix_heads) && t->local) ||

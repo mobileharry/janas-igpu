@@ -20,6 +20,7 @@
 #include "hc_inject.h" /* janas_spv_hc_inject */
 #include "hc_act.h"  /* janas_spv_hc_act */
 #include "hc_mean.h" /* janas_spv_hc_mean */
+#include "hc_upmix.h" /* janas_spv_hc_upmix */
 #include "hc_comb.h" /* janas_spv_hc_comb */
 #include "ng_gate.h" /* janas_spv_ng_gate */
 #include "ng_conv.h" /* janas_spv_ng_conv */
@@ -81,7 +82,8 @@ static void rec_act(struct janas_gpu *g, struct janas_gpu_tok *t,
 void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                          const struct janas_gpu_tok_model *md,
                          const struct janas_gpu_tok_layer *ly, int k,
-                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n)
+                         VkPipeline *bound, VkDeviceAddress xnf, uint32_t n,
+                         VkDeviceAddress add_out)
 {
     VkDeviceAddress B = t->buf.addr;
     uint32_t dm = md->dm, hc = md->hc, hd = hc * dm, r = md->hc_rank;
@@ -109,12 +111,24 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
         shownq8 = 1;
         fprintf(stderr, "hc mix q8 %d\n", q8);
     }
+    VkDeviceAddress nw_addr =
+        janas_gt_addr_of(g, norm, (size_t)hd * 4);
+    VkDeviceAddress up_addr = janas_gt_addr_of(
+        g, up, janas_gt_hc_bytes(uk, hd, r));
+    int use_upmix = q8 && dm == 2048 && hc == 4 && r == 256 && uk == 2 &&
+                    nw_addr && up_addr &&
+                    !getenv("JANAS_HC_UPMIX_OFF");
     struct push_hn pn = {.d = dm, .hc = hc, .eps = md->eps};
     janas_g_push_addr(pn.res, B + t->o_res);
-    janas_g_push_addr(pn.w, janas_gt_addr_of(g, norm, (size_t)hd * 4));
-    janas_g_push_addr(pn.xn, B + t->o_hxn);
+    janas_g_push_addr(pn.w, nw_addr);
+    janas_g_push_addr(pn.xn, use_upmix ? 0 : B + t->o_hxn);
+    janas_g_push_addr(pn.rinv, use_upmix ? B + t->o_hrinv : 0);
     janas_g_push_addr(pn.xb, f32mix ? 0 : B + t->o_hxb);
     janas_g_push_addr(pn.q32, q8 ? B + t->o_hcq32 : 0);
+    janas_g_push_addr(pn.out, add_out);
+    janas_g_push_addr(pn.inj, add_out ? B + t->o_inj : 0);
+    pn.add = add_out ? 1u : 0u;
+    pn.noxn = use_upmix ? 1u : 0u;
     janas_gt_bind(g, bound, t->p_hn);
     janas_gt_push(g, &pn, sizeof(pn));
     g->vkCmdDispatch(g->cb, hc, n, 1);
@@ -169,47 +183,69 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     rec_act(g, t, bound, B + t->o_lo, q8 ? 0 : B + t->o_lob, n * r, 1,
             q8 ? 1.0f / (float)hc : 0.0f);
     janas_g_compute_barrier(g);
-    if (q8) {
+    if (use_upmix) {
         janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
                              n, 0.0f);
-        struct janas_matvec_task tu = {.type = JANAS_Q8_0,
-                                       .w = up,
-                                       .rows = hd,
-                                       .cols = r,
-                                       .n_vec = n};
-        if (janas_g_record_task(g, bound, &tu, hd,
-                                B + t->o_hcq32, B + t->o_hg, hd) != 0) {
+        struct push_hup pu = {.n = n, .dm = dm, .hc = hc, .mode = 1u};
+        janas_g_push_addr(pu.w, up_addr);
+        janas_g_push_addr(pu.x, B + t->o_hcq32);
+        janas_g_push_addr(pu.res, B + t->o_res);
+        janas_g_push_addr(pu.rinv, B + t->o_hrinv);
+        janas_g_push_addr(pu.xn, 0);
+        janas_g_push_addr(pu.nw, nw_addr);
+        janas_g_push_addr(pu.out, xnf);
+        janas_gt_bind(g, bound, t->p_hup);
+        janas_gt_push(g, &pu, sizeof(pu));
+        g->vkCmdDispatch(g->cb, dm / 16u, 1, 1);
+        janas_g_compute_barrier(g);
+        janas_gt_stamp(g, t, PH_HDM);
+        /* the mean's quantized layouts, as hc_mean wrote them */
+        janas_gt_rec_norm_quant(g, t, bound, xnf, 0, 0, 0, 0, dm, md->eps,
+                                n);
+        janas_gt_stamp(g, t, PH_HCD);
+    } else {
+        if (q8) {
+            janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
+                                 n, 0.0f);
+            struct janas_matvec_task tu = {.type = JANAS_Q8_0,
+                                           .w = up,
+                                           .rows = hd,
+                                           .cols = r,
+                                           .n_vec = n};
+            if (janas_g_record_task(g, bound, &tu, hd,
+                                    B + t->o_hcq32, B + t->o_hg, hd) != 0) {
+                janas_gt_rec_dense(g, bound, uk,
+                                   janas_gt_addr_of(g, up,
+                                                    janas_gt_hc_bytes(uk, hd, r)),
+                                   B + (f32mix ? t->o_lo : t->o_lob),
+                                   B + t->o_hg, hd, r, hd, n, 1.0f);
+            }
+        } else
             janas_gt_rec_dense(g, bound, uk,
                                janas_gt_addr_of(g, up,
                                                 janas_gt_hc_bytes(uk, hd, r)),
                                B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg,
                                hd, r, hd, n, 1.0f);
-        }
-    } else
-        janas_gt_rec_dense(g, bound, uk,
-                           janas_gt_addr_of(g, up,
-                                            janas_gt_hc_bytes(uk, hd, r)),
-                           B + (f32mix ? t->o_lo : t->o_lob), B + t->o_hg,
-                           hd, r, hd, n, 1.0f);
-    janas_g_compute_barrier(g);
-    janas_gt_stamp(g, t, PH_HDM);
-    /* the input: the streams' mean, each times sigmoid(its gate), straight
-       into xnf and both quantized layouts */
-    struct push_hm pm = {.d = dm, .hc = hc};
-    janas_g_push_addr(pm.xn, B + t->o_hxn);
-    janas_g_push_addr(pm.g, B + t->o_hg);
-    janas_g_push_addr(pm.out, xnf);
-    janas_g_push_addr(pm.q256, B + t->o_q256);
-    janas_g_push_addr(pm.q32, B + t->o_q32);
-    janas_gt_bind(g, bound, t->p_hm);
-    janas_gt_push(g, &pm, sizeof(pm));
-    g->vkCmdDispatch(g->cb, (dm + 255) / 256, n, 1);
-    janas_g_compute_barrier(g);
-    janas_gt_stamp(g, t, PH_HCD);
-    /* two-pass precise: the residual layouts as well */
-    if (t->two_pass)
-        janas_gt_rec_norm_quant(g, t, bound, xnf, 0, 0, 0, 0, dm, md->eps,
-                                n);
+        janas_g_compute_barrier(g);
+        janas_gt_stamp(g, t, PH_HDM);
+        /* the input: the streams' mean, each times sigmoid(its gate),
+           straight into xnf and both quantized layouts */
+        struct push_hm pm = {.d = dm, .hc = hc};
+        janas_g_push_addr(pm.xn, B + t->o_hxn);
+        janas_g_push_addr(pm.g, B + t->o_hg);
+        janas_g_push_addr(pm.out, xnf);
+        janas_g_push_addr(pm.q256, B + t->o_q256);
+        janas_g_push_addr(pm.q32, B + t->o_q32);
+        janas_gt_bind(g, bound, t->p_hm);
+        janas_gt_push(g, &pm, sizeof(pm));
+        g->vkCmdDispatch(g->cb, (dm + 255) / 256, n, 1);
+        janas_g_compute_barrier(g);
+        janas_gt_stamp(g, t, PH_HCD);
+        /* two-pass precise: the residual layouts as well */
+        if (t->two_pass)
+            janas_gt_rec_norm_quant(g, t, bound, xnf, 0, 0, 0, 0, dm,
+                                    md->eps, n);
+    }
 }
 
 void janas_gt_rec_hc_combine(struct janas_gpu *g, struct janas_gpu_tok *t,
@@ -244,8 +280,16 @@ int janas_gt_rec_ng(struct janas_gpu *g, struct janas_gpu_tok *t,
        key product, and at bf16 for the value's */
     janas_gt_rec_norm_quant(g, t, bound, B + t->o_ngemb, 0, 0, 0, 0, dm,
                             md->eps, n);
-    if (janas_gt_rec_product(g, t, bound, &ly->ng_key, 0, B + t->o_ngk, n,
-                             hd) != 0)
+    int kbf = ly->ng_key.type == 30;
+    if (kbf) {
+        rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0, 0.0f);
+        janas_g_compute_barrier(g);
+        janas_gt_rec_bf16(
+            g, bound,
+            janas_gt_addr_of(g, ly->ng_key.w, (size_t)hd * dm * 2),
+            B + t->o_ngeb, B + t->o_ngk, hd, dm, hd, n, 1.0f);
+    } else if (janas_gt_rec_product(g, t, bound, &ly->ng_key, 0,
+                                    B + t->o_ngk, n, hd) != 0)
         return -1;
     /* the value: quantized as the key, on the same Q8_K rows of the
        embeddings (model_hc.c product), or bf16 on them at bf16 */
@@ -254,8 +298,11 @@ int janas_gt_rec_ng(struct janas_gpu *g, struct janas_gpu_tok *t,
                                  n, dm) != 0)
             return -1;
     } else {
-        rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0, 0.0f);
-        janas_g_compute_barrier(g);
+        if (!kbf) {
+            rec_act(g, t, bound, B + t->o_ngemb, B + t->o_ngeb, n * dm, 0,
+                    0.0f);
+            janas_g_compute_barrier(g);
+        }
         janas_gt_rec_bf16(
             g, bound, janas_gt_addr_of(g, ly->ng_value, (size_t)dm * dm * 2),
             B + t->o_ngeb, B + t->o_ngv, dm, dm, dm, n, 1.0f);
@@ -307,6 +354,9 @@ int janas_gt_hc_create(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_g_make_pipeline(g, janas_spv_hc_inject,
                               sizeof(janas_spv_hc_inject), &t->sm_inj,
                               &t->p_inj, 0) != VK_SUCCESS ||
+        janas_g_make_pipeline(g, janas_spv_hc_upmix,
+                              sizeof(janas_spv_hc_upmix), &t->sm_hup,
+                              &t->p_hup, 0) != VK_SUCCESS ||
         !g->pipe_dm[1])
         return -1;
     /* the n-gram layer's conv taps, copied once (the model's own are not
@@ -321,11 +371,11 @@ int janas_gt_hc_create(struct janas_gpu *g, struct janas_gpu_tok *t,
 
 void janas_gt_hc_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
 {
-    VkPipeline p[7] = {t->p_hn, t->p_ha, t->p_hm,  t->p_hcb,
-                       t->p_ngg, t->p_ngc, t->p_inj};
-    VkShaderModule s[7] = {t->sm_hn,  t->sm_ha,  t->sm_hm, t->sm_hcb,
-                           t->sm_ngg, t->sm_ngc, t->sm_inj};
-    for (int i = 0; i < 7; i++) {
+    VkPipeline p[8] = {t->p_hn, t->p_ha, t->p_hm,  t->p_hcb,
+                       t->p_ngg, t->p_ngc, t->p_inj, t->p_hup};
+    VkShaderModule s[8] = {t->sm_hn,  t->sm_ha,  t->sm_hm, t->sm_hcb,
+                           t->sm_ngg, t->sm_ngc, t->sm_inj, t->sm_hup};
+    for (int i = 0; i < 8; i++) {
         if (p[i])
             g->vkDestroyPipeline(g->dev, p[i], NULL);
         if (s[i])

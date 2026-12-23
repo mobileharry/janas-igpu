@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// The fast prompt for a mixture's IQ4_XS experts from the W8 layout
+// (iq4xs_w8_decode.comp): weights are int8 bytes read directly, scales f32
+// after rows*cols bytes of the expert's chunk. Tiles cover BN 64 token
+// vectors (iq4xs_mmid.comp: 16), so each expert's weights are read once per
+// 64 tokens; flat shared arrays keep the coalesced weight loads and the
+// conflict-free dot-product reads apart.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint NV = 8; // unused: the table's constants
+layout(constant_id = 1) const uint SG = 8;
+
+const uint BM = 64u, BN = 128u, KS = 4u, XB = 20u;
+const uint SA = 9u; // padded row stride: conflict-free reads in a subgroup
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SF { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+layout(push_constant) uniform P { uvec2 t; uint rows, nb, tiles, ngroups, q2off; } p;
+
+shared uint saq[BM * KS * SA];
+shared float sad[BM * KS];
+shared int sbq[BN * KS * 8];
+shared float sbd[BN * KS];
+
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
+
+void main()
+{
+    U4 T = U4(p.t);
+    uvec4 tl = T.v[p.tiles + gl_WorkGroupID.z];
+    uint e = tl.x;
+    uvec4 t0 = T.v[3u * e], t1 = T.v[3u * e + 1u];
+    uint nv = t1.z, ys = t1.w;
+    uint r0 = gl_WorkGroupID.x * BM, v0 = tl.y;
+    U1 W = U1(t0.xy);
+    U1 HW = U1(addv(t0.xy, p.rows * p.nb * 256u));
+    U4 X = U4(t0.zw);
+    F Y = F(t1.xy);
+    uint id = gl_LocalInvocationID.x;
+    uint rl = id % 32u, vq = (id / 32u) * 16u;
+    float sums[32];
+    [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
+    uint ngroups = p.nb * 8u;
+    for (uint g0 = 0; g0 < ngroups; g0 += KS) {
+        [[unroll]] for (uint it = 0; it < 8u; it++) {
+            uint t = id + it * 256u;
+            /* BM*KS*8 = 2048 words: threads 0..31 read one row's 4 groups */
+            uint rw = t / 32u, rem = t % 32u, k = rem / 8u, wi = rem % 8u;
+            uint r = min(r0 + rw, p.rows - 1u);
+            uint gg = g0 + k, s = gg / 8u, ib = gg % 8u;
+            uint wo = ((r / 16u) * p.nb + s) * 1024u + ib * 128u +
+                      wi * 16u + (r % 16u);
+            saq[((k * BM + rw) * SA) + wi] = W.v[wo];
+        }
+        if (id < BM * KS) {
+            uint rw = id % BM, k = id / BM;
+            uint r = min(r0 + rw, p.rows - 1u);
+            uint gg = g0 + k, s = gg / 8u, ib = gg % 8u;
+            uint hb = (((r / 16u) * p.nb + s) * 10u) * 16u + (r % 16u);
+            float d = uintBitsToFloat(HW.v[hb]);
+            uint sw = HW.v[hb + (2u + ib / 2u) * 16u];
+            uint bv = (sw >> (8u * (2u * (ib & 1u)))) & 0xffu;
+            int sc = int(bv ^ 0x80u) - 128;
+            sad[k * BM + rw] = d * float(sc);
+        }
+        [[unroll]] for (uint it = 0; it < 4u; it++) {
+            uint t = id + it * 256u;
+            uint v = t / 8u, rem = t % 8u, k = rem / 2u, iqs = rem % 2u;
+            uint vv = min(v0 + v, nv - 1u);
+            uint g = g0 + k, b = g / 8u, j = g % 8u;
+            uint xo = (vv * p.nb + b) * XB;
+            uvec4 q = X.v[xo + 2u * j + iqs];
+            uint bi = (k * BN + v) * 8u + 4u * iqs;
+            sbq[bi] = int(q.x);
+            sbq[bi + 1u] = int(q.y);
+            sbq[bi + 2u] = int(q.z);
+            sbq[bi + 3u] = int(q.w);
+            if (iqs == 0u)
+                sbd[k * BN + v] = uintBitsToFloat(X.v[xo + 18u].x);
+        }
+        barrier();
+        for (uint k = 0; k < KS; k++) {
+            uint ca[2][8];
+            float da[2];
+            [[unroll]] for (uint r = 0; r < 2u; r++) {
+                uint a = (k * BM + rl + r * 32u) * SA;
+                [[unroll]] for (uint i = 0; i < 8u; i++) ca[r][i] = saq[a + i];
+                da[r] = sad[k * BM + rl + r * 32u];
+            }
+            [[unroll]] for (uint c = 0; c < 16u; c++) {
+                uint bo = (k * BN + vq + c) * 8u;
+                int qb[8];
+                [[unroll]] for (uint i = 0; i < 8u; i++) qb[i] = sbq[bo + i];
+                float d8 = sbd[k * BN + vq + c];
+                [[unroll]] for (uint r = 0; r < 2u; r++) {
+                    int q = 0;
+                    [[unroll]] for (uint i = 0; i < 8u; i++)
+                        q += dotPacked4x8EXT(int(ca[r][i]), qb[i]);
+                    sums[c * 2u + r] += d8 * da[r] * float(q);
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint c = 0; c < 16u; c++)
+        [[unroll]] for (uint r = 0; r < 2u; r++) {
+            uint row = r0 + rl + r * 32u, v = v0 + vq + c;
+            if (row < p.rows && v < nv)
+                Y.v[v * ys + row] = sums[c * 2u + r];
+        }
+}

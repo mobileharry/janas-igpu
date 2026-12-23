@@ -1459,6 +1459,7 @@ int janas_expert_cache_fetch_many(struct janas_expert_cache *c, uint32_t layer,
     return 0;
 }
 
+
 void janas_expert_cache_stats(const struct janas_expert_cache *c,
                               struct janas_expert_cache_stats *s)
 {

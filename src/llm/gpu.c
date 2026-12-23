@@ -56,6 +56,10 @@
 #include "q3k_mmid.h"      /* janas_spv_q3k_mmid */
 #include "q4k_mmid.h"      /* janas_spv_q4k_mmid */
 #include "q5k_mmid.h"      /* janas_spv_q5k_mmid */
+#include "iq4xs_mmid.h"    /* janas_spv_iq4xs_mmid */
+#include "iq4xs_wmid.h"    /* janas_spv_iq4xs_wmid */
+#include "iq4xs_w8_decode.h" /* janas_spv_iq4xs_w8_decode */
+#include "iq4xs_w8_mmid.h" /* janas_spv_iq4xs_w8_mmid */
 #include "q6kp_mmid.h"     /* janas_spv_q6kp_mmid */
 #include "q6k_mmid.h"      /* janas_spv_q6k_mmid */
 #include "iq3s_matvec.h"   /* janas_spv_iq3s_matvec */
@@ -1024,6 +1028,26 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       &g->sm_id5, &g->pipe_id5, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_id5 = VK_NULL_HANDLE;
+    /* IQ4_XS experts (iq4xs_mmid.comp): without it they use iqk_mmid's
+       KIND 8 */
+    if (make_pipeline(g, janas_spv_iq4xs_mmid, sizeof(janas_spv_iq4xs_mmid),
+                      &g->sm_idx4, &g->pipe_idx4, 0, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_idx4 = VK_NULL_HANDLE;
+    /* R40: IQ4_XS experts in wide tiles (64 rows by 128 vectors) */
+    if (make_pipeline(g, janas_spv_iq4xs_wmid, sizeof(janas_spv_iq4xs_wmid),
+                      &g->sm_idx4w, &g->pipe_idx4w, 0, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_idx4w = VK_NULL_HANDLE;
+    /* R40: IQ4_XS experts from the W8 layout (joined MoE stage) */
+    if (make_pipeline(g, janas_spv_iq4xs_w8_decode,
+                      sizeof(janas_spv_iq4xs_w8_decode), &g->sm_idxd,
+                      &g->pipe_idxd, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
+        g->pipe_idxd = VK_NULL_HANDLE;
+    if (make_pipeline(g, janas_spv_iq4xs_w8_mmid,
+                      sizeof(janas_spv_iq4xs_w8_mmid), &g->sm_idxw,
+                      &g->pipe_idxw, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
+        g->pipe_idxw = VK_NULL_HANDLE;
     /* qwen4exp's types for the fast prompt (Q5_0 and Q2_0 tiles, iq4nl_mmq
        KIND 2 and 3) and its experts' (b32_mmid KIND 0, 2, 3: IQ4_NL, Q5_0,
        Q2_0), and NVFP4's experts (KIND 4: Inkling-2-Mini's in unsloth's
@@ -1535,14 +1559,20 @@ void janas_gpu_destroy(struct janas_gpu *g)
             if (g->sm_dv[i])
                 g->vkDestroyShaderModule(g->dev, g->sm_dv[i], NULL);
         }
-        for (int i = 0; i < 6; i++) {
-            VkPipeline pp = i == 5   ? g->pipe_id5
+        for (int i = 0; i < 9; i++) {
+            VkPipeline pp = i == 8   ? g->pipe_idxw
+                            : i == 7 ? g->pipe_idxd
+                            : i == 6 ? g->pipe_idx4
+                            : i == 5 ? g->pipe_id5
                             : i == 4 ? g->pipe_id3
                             : i == 3 ? g->pipe_idmx
                             : i == 2 ? g->pipe_id6s
                             : i      ? g->pipe_id6
                                      : g->pipe_id4;
-            VkShaderModule ss = i == 5   ? g->sm_id5
+            VkShaderModule ss = i == 8   ? g->sm_idxw
+                                : i == 7 ? g->sm_idxd
+                                : i == 6 ? g->sm_idx4
+                                : i == 5 ? g->sm_id5
                                 : i == 4 ? g->sm_id3
                                 : i == 3 ? g->sm_idmx
                                 : i == 2 ? g->sm_id6s
@@ -1553,6 +1583,10 @@ void janas_gpu_destroy(struct janas_gpu *g)
             if (ss)
                 g->vkDestroyShaderModule(g->dev, ss, NULL);
         }
+        if (g->pipe_idx4w)
+            g->vkDestroyPipeline(g->dev, g->pipe_idx4w, NULL);
+        if (g->sm_idx4w)
+            g->vkDestroyShaderModule(g->dev, g->sm_idx4w, NULL);
         if (g->sm_mm6s)
             g->vkDestroyShaderModule(g->dev, g->sm_mm6s, NULL);
         if (g->sm_mm3)

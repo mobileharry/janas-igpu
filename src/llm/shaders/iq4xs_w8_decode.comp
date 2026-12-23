@@ -1,0 +1,113 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// IQ4_XS expert matrices (gate, up) decoded once into inferzero's W8 layout
+// (decode.cl w8_decode_sb / W8_DST): rows in groups of 16, 16 lanes
+// interleaved per word, per superblock 8 groups of 32 values and a
+// 10-word per-lane header (d, 0, 16 int8 scales, 0s). One thread is one
+// (row group, expert, matrix, superblock) at one lane of the 16-row group.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U1W { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 at, wg, wu;
+    uint e0, rows, cols;
+} p;
+
+const int IQ4[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                            1, 13, 25, 38, 53, 69, 89, 113);
+shared uint KV[16];
+
+uvec2 addv(uvec2 a, uint o)
+{
+    uint c, lo = uaddCarry(a.x, o, c);
+    return uvec2(lo, a.y + c);
+}
+
+uint lv4(uint w)
+{
+    return KV[w & 15u] | (KV[(w >> 8) & 15u] << 8) |
+           (KV[(w >> 16) & 15u] << 16) | (KV[(w >> 24) & 15u] << 24);
+}
+
+void main()
+{
+    uint lid = gl_LocalInvocationID.x;
+    if (lid < 16u)
+        KV[lid] = uint(IQ4[lid]) & 0xffu;
+    barrier();
+    uint rows = p.rows, cols = p.cols;
+    if ((rows % 16u) != 0u || (cols % 256u) != 0u)
+        return;
+    uint nsb = cols / 256u, rg = rows / 16u;
+    uint tasks = rg * 64u * 2u * nsb;
+    uint gid = gl_GlobalInvocationID.x;
+    uint lane = gid % 16u, task = gid / 16u;
+    if (task >= tasks)
+        return;
+    uint t = task;
+    uint gr = t % rg; t /= rg;
+    uint ex = t % 64u; t /= 64u;
+    uint mat = t % 2u; t /= 2u;
+    uint s = t;
+    if (s >= nsb)
+        return;
+    uint e = p.e0 + ex;
+    U4 AT = U4(p.at);
+    uvec4 w0 = AT.v[3u * e];
+    uvec2 raw = mat == 0u ? w0.xy : w0.zw;
+    if ((raw.x | raw.y) == 0u)
+        return; /* an expert this layer did not choose: nothing to decode */
+    uint wb = rows * cols; /* weight bytes per matrix */
+    uint hwords = (rows / 16u) * nsb * 10u * 16u;
+    uint chunk = wb + hwords * 4u;
+    uvec2 base = addv(mat == 0u ? p.wg : p.wu, ex * chunk);
+    uint row = gr * 16u + lane;
+    U1 R = U1(raw);
+    uint boff = (row * nsb + s) * 34u;
+    uint h0 = R.v[boff], h1 = R.v[boff + 1u];
+    float d = unpackHalf2x16(h0).x;
+    uint sh = h0 >> 16;
+    uint scw[4] = uint[4](0u, 0u, 0u, 0u);
+    U1W W = U1W(base);
+    [[unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+        uint ls = ((h1 >> (8u * (ib / 2u) + 4u * (ib & 1u))) & 15u) |
+                  (((sh >> (2u * ib)) & 3u) << 4);
+        int sc = int(ls) - 32;
+        uint sb = uint(sc) & 0xffu;
+        scw[ib / 2u] |= (sb << (8u * ((ib & 1u) * 2u))) |
+                        (sb << (8u * ((ib & 1u) * 2u + 1u)));
+        uint qo = boff + 2u + 4u * ib;
+        uint q0 = R.v[qo], q1 = R.v[qo + 1u], q2 = R.v[qo + 2u],
+             q3 = R.v[qo + 3u];
+        uint wo = ((gr * nsb + s) * 1024u) + ib * 128u + lane;
+        W.v[wo] = lv4(q0 & 0x0f0f0f0fu);
+        W.v[wo + 16u] = lv4(q1 & 0x0f0f0f0fu);
+        W.v[wo + 32u] = lv4(q2 & 0x0f0f0f0fu);
+        W.v[wo + 48u] = lv4(q3 & 0x0f0f0f0fu);
+        W.v[wo + 64u] = lv4((q0 >> 4u) & 0x0f0f0f0fu);
+        W.v[wo + 80u] = lv4((q1 >> 4u) & 0x0f0f0f0fu);
+        W.v[wo + 96u] = lv4((q2 >> 4u) & 0x0f0f0f0fu);
+        W.v[wo + 112u] = lv4((q3 >> 4u) & 0x0f0f0f0fu);
+    }
+    /* header after the weights: 10 words a lane, fields at stride 16 */
+    U1W H = U1W(addv(base, wb));
+    uint hb = ((gr * nsb + s) * 10u) * 16u + lane;
+    H.v[hb] = floatBitsToUint(d);
+    H.v[hb + 16u] = 0u;
+    H.v[hb + 32u] = scw[0];
+    H.v[hb + 48u] = scw[1];
+    H.v[hb + 64u] = scw[2];
+    H.v[hb + 80u] = scw[3];
+    H.v[hb + 96u] = 0u;
+    H.v[hb + 112u] = 0u;
+    H.v[hb + 128u] = 0u;
+    H.v[hb + 144u] = 0u;
+}

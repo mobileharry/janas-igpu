@@ -1083,81 +1083,6 @@ static int hd_for_gpu(struct janas_llm_model *m, struct janas_gpu_tok_model *md,
     return 0;
 }
 
-/* R43: the indexer's BF16 q and k projections loaded once as Q8_0 (rows of
-   the former followed by the latter), so the whole token blocks do one W8
-   GEMM for both (inferzero load_q8_concat + qsa_ix). */
-static int ix_build(struct janas_llm_model *m, char *err, size_t len)
-{
-    if (!m->ix_heads || !m->n_attn)
-        return 0;
-    size_t dm = m->d_model, d = m->ix_dim;
-    size_t qr = (size_t)m->ix_heads * d, kr = d,
-           rb = dm / 32 * 34, per = (qr + kr) * rb;
-    size_t total = 0;
-    for (uint32_t l = 0; l < m->n_layer; l++) {
-        const struct layer *ly = &m->layers[l];
-        if (ly->rec || !ly->ix_q)
-            continue;
-        total = (total + 255) / 256 * 256 + per;
-    }
-    if (!total)
-        return 0;
-    size_t bytes = (total + 4095) / 4096 * 4096;
-    if (!m->gtok_ix_w) {
-        uint8_t *buf = janas_aligned_alloc(4096, bytes);
-        float *row = malloc(dm * sizeof(float));
-        if (!buf || !row) {
-            janas_aligned_free(buf);
-            free(row);
-            snprintf(err, len, "out of memory for the indexer's Q8_0 weights");
-            return -1;
-        }
-        size_t at = 0;
-        for (uint32_t l = 0; l < m->n_layer; l++) {
-            const struct layer *ly = &m->layers[l];
-            if (ly->rec || !ly->ix_q)
-                continue;
-            at = (at + 255) / 256 * 256;
-            uint8_t *dst = buf + at;
-            const uint16_t *src[2] = {data(m, ly->ix_q), data(m, ly->ix_k)};
-            size_t nr[2] = {qr, kr};
-            for (int t = 0; t < 2; t++) {
-                size_t base_r = t ? qr : 0;
-                for (size_t r = 0; r < nr[t]; r++) {
-                    const uint16_t *s = src[t] + r * dm;
-                    for (size_t i = 0; i < dm; i++) {
-                        uint32_t u = (uint32_t)s[i] << 16;
-                        memcpy(&row[i], &u, 4);
-                    }
-                    janas_q8_0_quantize(
-                        row,
-                        (struct janas_block_q8_0 *)(dst + (base_r + r) * rb),
-                        dm);
-                }
-            }
-            at += per;
-        }
-        free(row);
-        if (janas_gpu_import(m->gpu, buf, bytes) != 0) {
-            janas_aligned_free(buf);
-            snprintf(err, len, "the indexer's Q8_0 weights cannot reach the GPU");
-            return -1;
-        }
-        m->gtok_ix_w = buf;
-    }
-    /* the layers' pointers into the one buffer (for a rebuilt token) */
-    size_t at = 0;
-    for (uint32_t l = 0; l < m->n_layer; l++) {
-        const struct layer *ly = &m->layers[l];
-        if (ly->rec || !ly->ix_q)
-            continue;
-        at = (at + 255) / 256 * 256;
-        m->gtok_layers[l].ix_qk8 = m->gtok_ix_w + at;
-        at += per;
-    }
-    return 0;
-}
-
 static int build(struct janas_llm_model *m, char *err, size_t len)
 {
     uint32_t dm = m->d_model;
@@ -1484,8 +1409,6 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .ctx = m,
         .ng_layer = m->n_layer};
     m->gtok_md.long_ctx = janas_long_ctx(m->gtok_md.cap);
-    if (ix_build(m, err, len) != 0)
-        return -1;
     if (m->a->hc && hc_build(m, err, len) != 0)
         return -1;
     build_mtp(m, err, len);

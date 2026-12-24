@@ -167,32 +167,7 @@ int janas_gt_rec_product(struct janas_gpu *g, struct janas_gpu_tok *t,
     k.n_vec = n;
     k.x_stride = 0;
     k.y_stride = 0;
-    k.x_in_32 = 0;
     int x32 = janas_g_x_in_32(k.type);
-    /* R43: Q5_K dense (attn_qkv / attn_gate) through the W8 dense GEMM
-       (layout 103, per-32 scales) needs the blocks-of-32 activation layout */
-    static int w8_q5_on = -1;
-    if (w8_q5_on < 0) {
-        const char *e = getenv("JANAS_W8_Q5K");
-        w8_q5_on = e ? atoi(e) != 0 : 1;
-    }
-    static int w8_dense_on = -1;
-    if (w8_dense_on < 0) {
-        const char *e = getenv("JANAS_W8_DENSE");
-        w8_dense_on = e ? atoi(e) != 0 : 1;
-    }
-    if (w8_q5_on && w8_dense_on && janas_gpu_fast_prompt() &&
-        k.type == JANAS_Q5_K && n >= JANAS_GPU_FAST_N && xoff == 0 &&
-        k.rows && k.cols % JANAS_QK == 0 && g->pipe_w5kd && g->pipe_w5kg) {
-        /* the W8 dense staging buffer holds 64 MiB: a larger matrix stays
-           on the generic path with the blocks-of-256 activations */
-        size_t groups = (k.rows + 15) / 16, nsb = k.cols / JANAS_QK;
-        size_t wh_off = (groups * nsb * 1024u * 4u + 255) / 256 * 256;
-        if (wh_off + groups * nsb * 96u * 4u <= (64u << 20)) {
-            x32 = 1;
-            k.x_in_32 = 1;
-        }
-    }
     size_t xo = xoff + (x32 ? t->o_q32 : t->o_q256);
     VkDeviceAddress xa = t->buf.addr + xo;
     uint32_t q2off = 0;
@@ -284,13 +259,8 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     uint32_t hs_c = md->n_rec * (md->d_conv - 1) * cc,
              so_c = ly->slot * (md->d_conv - 1) * cc;
     VkDeviceAddress CS = janas_gt_addr_of(g, md->conv_state, (size_t)hs_c * 8);
-    struct push_gconv pc = {.cc = cc,
-                            .d = md->d_conv,
-                            .hs = hs_c,
-                            .so = so_c,
-                            .n = n,
-                            .nkh = md->nkh,
-                            .eps = md->eps};
+    struct push_gconv pc = {
+        .cc = cc, .d = md->d_conv, .hs = hs_c, .so = so_c, .n = n};
     janas_g_push_addr(pc.mixed, MIX);
     janas_g_push_addr(pc.out, CONV);
     janas_g_push_addr(pc.w, B + pr[PAR_CONV]);
@@ -299,10 +269,23 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pc.log, LM);
     janas_gt_bind(g, bound, t->p_gc);
     janas_gt_push(g, &pc, sizeof(pc));
-    /* R43: vectorized conv + SiLU + q/k L2 norm fused (gdn_conv.comp):
-       one 128-channel group a subgroup, gl_NumSubgroups groups a work-group */
-    uint32_t nsg = 64u / g->sg;
-    g->vkCmdDispatch(g->cb, (cc / 128u + nsg - 1u) / nsg, rows, 1);
+    g->vkCmdDispatch(g->cb, cc / 256, rows, 1);
+    janas_g_compute_barrier(g);
+    struct push_gcst ps = {
+        .cc = cc, .d = md->d_conv, .hs = hs_c, .so = so_c, .n = n};
+    janas_g_push_addr(ps.mixed, MIX);
+    janas_g_push_addr(ps.state, CS);
+    janas_g_push_addr(ps.pos, POS);
+    janas_g_push_addr(ps.log, LM);
+    janas_gt_bind(g, bound, t->p_gs);
+    janas_gt_push(g, &ps, sizeof(ps));
+    g->vkCmdDispatch(g->cb, cc / 256, 1, 1);
+    struct push_gl2 pl = {.cc = cc, .eps = md->eps, .n = n};
+    janas_g_push_addr(pl.x, CONV);
+    janas_g_push_addr(pl.pos, POS);
+    janas_gt_bind(g, bound, t->p_gl);
+    janas_gt_push(g, &pl, sizeof(pl));
+    g->vkCmdDispatch(g->cb, 2 * md->nkh, rows, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_SSM_CONV);
     /* the recurrence, then each head's norm, gate and quantization */

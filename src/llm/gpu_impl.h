@@ -197,8 +197,6 @@ struct janas_gpu {
     /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS */
     VkShaderModule sm_w8qd, sm_w8qg;
     VkPipeline pipe_w8qd, pipe_w8qg;
-    VkShaderModule sm_w5kd, sm_w5kg; /* R43: Q5_K W8 dense decode + GEMM */
-    VkPipeline pipe_w5kd, pipe_w5kg;
     struct stage w8s; /* R41: Q8_0 W8 dense weight staging */
     /* R42: cached mixer command buffer W8 slots (owner decodes, other
        blocks reuse; slot_off reset for each recording) */

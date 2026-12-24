@@ -2236,7 +2236,6 @@ void janas_llm_model_free(struct janas_llm_model *m)
                                   the resident region it allocated */
     janas_aligned_free(m->gtok_att_in);
     janas_aligned_free(m->gtok_ix_ring);
-    janas_aligned_free(m->gtok_ix_w);
     free(m->gtok_ix_rope);
     janas_expert_cache_destroy(m->cache);
     janas_m_iqt_free(m);

@@ -364,6 +364,12 @@ static int gtok_fetch(void *ctx, uint32_t layer, const uint32_t *ids, size_t n,
     return janas_expert_cache_fetch_many(m->cache, layer, ids, n, slots);
 }
 
+static void gtok_pin(void *ctx, uint32_t layer, int on)
+{
+    struct janas_llm_model *m = ctx;
+    janas_expert_cache_pin_layer(m->cache, layer, on);
+}
+
 /* JANAS_GPU_DEMOTE=0: the experts copied into the card's tier keep their
    place in the cache */
 static int demote_on(void)
@@ -1354,6 +1360,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
         .out_norm = m->a->hc ? NULL : f32(m, m->out_norm),
         .output = task_of(m, m->output, m->n_vocab, dm),
         .cpu_head = m->gpu_cpu_head,
+        .group_tokens = janas_llm_model_group_max(m),
         .gated_q = m->a->attn_gate,
         .n_rec = m->a->rec ? m->n_rec : 0,
         .ds = m->ds,
@@ -1377,6 +1384,7 @@ static int build(struct janas_llm_model *m, char *err, size_t len)
                          ? (uint32_t)(janas_expert_cache_slots(m->cache) / 2)
                          : 0,
         .demote = moe && demote_on() ? gtok_demote : NULL,
+        .pin = moe ? gtok_pin : NULL,
         .routed = moe ? gtok_routed : NULL,
         /* JANAS_PREFETCH_PREFILL=0 keeps a block's reads ahead off here
            too, as on the CPU's path */

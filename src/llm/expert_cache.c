@@ -28,7 +28,7 @@
 #define NONE JANAS_EC_NONE
 #define PF_MAX JANAS_EC_PF_MAX
 /* reads in flight at most: a request asks for 256 experts at most */
-#define URING_QUEUE 256
+#define URING_QUEUE 1024
 /* and at most this many in one batch for the ring to be the better way */
 #define URING_BATCH 4
 /* and again from this many times the threads of the I/O pool on */
@@ -184,13 +184,13 @@ static int32_t victim(struct janas_expert_cache *c, int k, int gpu)
         for (uint32_t d = 0; d < nl; d++) {
             uint32_t l = (c->cur_layer + nl - d) % nl;
             for (int32_t s = lt[l]; s != NONE; s = c->lprev[s])
-                if (c->stamp[s] != c->request && !c->pf_flag[s] &&
+                if (c->stamp[s] != c->request && !c->pf_flag[s] && !c->pin[s] &&
                     (!lim || s < lim))
                     return s;
         }
     }
     for (int32_t s = cl->tail; s != NONE; s = c->prev[s])
-        if (c->stamp[s] != c->request && !c->pf_flag[s] &&
+        if (c->stamp[s] != c->request && !c->pf_flag[s] && !c->pin[s] &&
             (!lim || s < lim))
             return s;
     return NONE;
@@ -230,6 +230,19 @@ static int gg_open(const char *path, int direct)
 {
     if (!path)
         return -1;
+#ifdef _WIN32
+    /* overlapped, like reopen.c's direct reads: uring_win.c's ReadFile only
+       runs in flight (and overlaps the GPU) on a handle opened so */
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
+    if (fd < 0)
+        return -1;
+    int r = janas_reopen_read(fd, direct);
+    if (r >= 0) {
+        close(fd);
+        return r;
+    }
+    return fd;
+#else
 #ifdef O_DIRECT
     int fd = direct ? open(path, O_RDONLY | O_CLOEXEC | O_DIRECT) : -1;
 #else
@@ -237,6 +250,7 @@ static int gg_open(const char *path, int direct)
     (void)direct;
 #endif
     return fd >= 0 ? fd : open(path, O_RDONLY | O_CLOEXEC);
+#endif
 }
 
 static void io_worker(void *arg, int tid, int n_threads)
@@ -664,6 +678,7 @@ static struct janas_expert_cache *part_create(const struct janas_jns *j,
     c->lhead = malloc(n_lists * sizeof(int32_t));
     c->ltail = malloc(n_lists * sizeof(int32_t));
     c->pf_flag = calloc(n_slots, 1);
+    c->pin = calloc(n_slots ? n_slots : 1, 1);
     c->made = calloc(n_slots ? n_slots : 1, 1);
     if (c->n_cls > 1 && (c->slot_cls = malloc(n_slots ? n_slots : 1)))
         for (int k = 0; k < c->n_cls; k++)
@@ -820,6 +835,7 @@ void janas_expert_cache_destroy(struct janas_expert_cache *c)
         janas_uring_destroy(c->pf_ring[p]);
     }
     free(c->pf_flag);
+    free(c->pin);
     free(c->made);
     if (c->has_coordinator) {
         pthread_mutex_lock(&c->lock);
@@ -1193,6 +1209,28 @@ int janas_expert_cache_prefetch_gpu(struct janas_expert_cache *c,
 int janas_expert_cache_can_prefetch(const struct janas_expert_cache *c)
 {
     return c->pf_ring[0] != NULL;
+}
+
+void janas_expert_cache_pin_layer(struct janas_expert_cache *c, uint32_t layer,
+                                  int on)
+{
+    if (!c || !c->pin)
+        return;
+    if (c->wide && layer >= c->n_layer) {
+        janas_expert_cache_pin_layer(c->wide, layer, on);
+        return;
+    }
+    if (layer >= c->n_layer || !c->j)
+        return;
+    size_t ne = c->j->h.n_expert;
+    int64_t base = (int64_t)layer * (int64_t)ne;
+    pthread_mutex_lock(&c->api_lock);
+    for (size_t s = 0; s < c->n_slots; s++) {
+        int64_t k = c->key[s];
+        if (k >= base && k < base + (int64_t)ne)
+            c->pin[s] = on ? 1 : 0;
+    }
+    pthread_mutex_unlock(&c->api_lock);
 }
 
 /* begin, and with same set the request before's still: its slots are not

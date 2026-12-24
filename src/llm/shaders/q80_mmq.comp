@@ -55,6 +55,7 @@ void main()
     uint warp = id / WARP, tiw = id % WARP;
     uint tiwr = tiw % (WM / TM), tiwc = tiw / (WM / TM);
     uint warp_r = warp % (BM / WM), warp_c = warp / (BM / WM);
+
     float sums[WNITER * TN * TM];
     [[unroll]] for (uint i = 0; i < WNITER * TN * TM; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;

@@ -300,6 +300,13 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, md->nv * (md->ds / 16), 1, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_SSM_REC);
+    /* R42: the gate quantizes d_inner values per token, wider than the
+       dm-sized group q layout; use the single-block scratch q buffers */
+    size_t sv_q256 = t->o_q256, sv_q32 = t->o_q32;
+    if (t->grp_persist) {
+        t->o_q256 = t->o_tok_q256;
+        t->o_q32 = t->o_tok_q32;
+    }
     struct push_ggate pq = {
         .d = md->d_inner, .nv = md->nv, .eps = md->eps, .sig = md->hc != 0};
     janas_g_push_addr(pq.att, ATT);
@@ -325,7 +332,10 @@ int janas_gt_rec_gdn(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_gt_rec_hd(g, t, bound, B + t->o_hdx, md->d_inner, n, 1,
                         B + t->o_q256, B + t->o_q32, 0);
     janas_gt_stamp(g, t, PH_SSM_GATE);
-    if (janas_gt_rec_product(g, t, bound, &ly->ssm_out, 0, YWO, n, 0) != 0)
+    int gout = janas_gt_rec_product(g, t, bound, &ly->ssm_out, 0, YWO, n, 0);
+    t->o_q256 = sv_q256;
+    t->o_q32 = sv_q32;
+    if (gout != 0)
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_WO);
@@ -493,7 +503,13 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (t->stop_after_attn)
         return 0;
     /* the runs joined and the output quantized for wo, a workgroup a
-       block of 256 */
+       block of 256; the width is qd, so it uses the single-block scratch
+       q buffers instead of the dm-sized group q layout */
+    size_t sv_q256 = t->o_q256, sv_q32 = t->o_q32;
+    if (t->grp_persist) {
+        t->o_q256 = t->o_tok_q256;
+        t->o_q32 = t->o_tok_q32;
+    }
     struct push_am pm = {.hd = hd,
                          .nch = t->rec_nch,
                          .ps = (uint32_t)janas_gt_part_tok(t, md, t->rec_nch),
@@ -522,7 +538,10 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
                         B + t->o_q32, 0);
     janas_gt_stamp(g, t, PH_MERGE);
     /* the output projection */
-    if (janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0) != 0)
+    int aout = janas_gt_rec_product(g, t, bound, &ly->wo, 0, YWO, n, 0);
+    t->o_q256 = sv_q256;
+    t->o_q32 = sv_q32;
+    if (aout != 0)
         return -1;
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_WO);

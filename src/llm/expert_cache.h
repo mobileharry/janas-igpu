@@ -286,6 +286,11 @@ int janas_expert_cache_prefetch_gpu(struct janas_expert_cache *c,
 /* Whether this cache can read ahead at all (the kernel has io_uring). */
 int janas_expert_cache_can_prefetch(const struct janas_expert_cache *c);
 
+/* R42: keep the slots of a layer whose experts a submitted GPU batch is
+   still reading from being evicted while the host fills the next layer. */
+void janas_expert_cache_pin_layer(struct janas_expert_cache *c,
+                                  uint32_t layer, int on);
+
 /*
  * in[i] = 1 where expert ids[i] of the layer is in the cache (or being read
  * into it), 0 where a request would read it. Nothing is touched: a question,

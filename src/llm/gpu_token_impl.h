@@ -202,6 +202,7 @@ struct push_ixc {
     uint32_t sc[2], list[2], pos[2];
     uint32_t r, keep, nbs, ls;
 };
+int janas_gt_wait(struct janas_gpu *g);
 _Static_assert(sizeof(struct push_ngg) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
 /* The attention's positions a run (attn_decode.comp C), and the shapes its
@@ -325,6 +326,22 @@ struct janas_gpu_tok {
     int moe_joined;        /* experts of each layer across the group's blocks */
     int join_rec;          /* recording a joined group's segments */
     int w8_on;             /* joined stage's plan/experts on the W8 layout */
+    int w8_owner;          /* R42: this block's mixer CB is slot 0 owner */
+    /* R42: expert-plan prefetch masks: the current prompt's union across
+       groups, the previous prompt's union for a new prompt's first group */
+    uint8_t *lp_cur, *lp_prev_prompt;
+    const uint8_t *lp_pf;  /* the mask a group's prefetch_ahead reads */
+    int stash_slim;        /* R42: joined stash omits the unused o_sh */
+    /* R42: the joined group keeps its blocks' q256/q32/router-choice/
+       shared-weight fields in a contiguous group area at the end of buf,
+       so join_layer reads them in place and stash never copies them */
+    int grp_persist;
+    uint32_t grp_tokens;   /* R42: current group's total tokens */
+    size_t o_grp_q256, o_grp_q32, o_grp_pe, o_grp_pw, o_grp_shw, o_grp_yd;
+    size_t o_grp_res, o_grp_ngemb, o_grp_rope;
+    size_t o_tok_q256, o_tok_q32; /* single-block q scratch for d_inner */
+    size_t grp_qstride, grp_pstride, grp_ystride, grp_rstride, grp_ngstride,
+        grp_ropestride;
     uint64_t w8_base, w8_at;
     VkQueryPool qp;        /* timestamps, if profiling */
     uint32_t n_ts;         /* written this token */
@@ -420,15 +437,25 @@ struct janas_gpu_tok {
     struct stage stash;
     size_t stash_per;
     uint32_t stash_len;
+    /* R41: one batch submission a layer in the joined group (its mixer
+       segments and stash copies with the layer's experts' command buffer):
+       the stash copies' own command buffers and the host-visible snapshot
+       of each block's router choice for lp_note */
+    VkCommandBuffer *cb_stash;
+    uint32_t cb_stash_n;
+    struct stage pe_snap;
+    size_t pe_snap_stride;
     size_t jb; /* the scratch starts after the buffer's constants */
     /* ... and the submissions of the shapes a group's blocks have that
        seg_cb, recorded for one number of runs a shape, does not hold:
        each shape's for its runs, the oldest given up first */
-#define GT_GSEG 16
+#define GT_GSEG 48
     struct gseg {
         VkCommandBuffer *cb;
-        uint32_t n, nch, age;
+        uint32_t *snch; /* per-segment recorded runs (0: not recorded yet) */
+        uint32_t n, nch, first, age, pref;
         int ai, hi;
+        uint32_t slot; /* 0: the seg_cb table's, else a block slot's own */
     } gseg[GT_GSEG];
     uint32_t gseg_age;
     VkShaderModule sm_tk, sm_ga, sm_cb, sm_sm;
@@ -544,6 +571,10 @@ int janas_gt_submit_wait2(struct janas_gpu *g, VkCommandBuffer pre,
 /* cbs[0..n) in one submission, NULL ones left out; waited for if wait */
 int janas_gt_submit_list(struct janas_gpu *g, const VkCommandBuffer *cbs,
                          uint32_t n, int wait);
+/* R42: submit a batch, do host-side work while the GPU runs, then wait */
+int janas_gt_submit_list_begin(struct janas_gpu *g, const VkCommandBuffer *cbs,
+                               uint32_t n);
+int janas_gt_wait_fence(struct janas_gpu *g);
 
 /* gpu_token_rec.c: the commands, recorded into g->cb */
 void janas_gt_stamp(struct janas_gpu *g, struct janas_gpu_tok *t, int ph);

@@ -195,6 +195,13 @@ struct janas_gpu {
     VkPipeline pipe32[N_B32];
     VkPipeline pipex4, pipe3, pipei3; /* IQ4_XS, Q3_K, IQ3_S */
     /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS */
+    VkShaderModule sm_w8qd, sm_w8qg;
+    VkPipeline pipe_w8qd, pipe_w8qg;
+    struct stage w8s; /* R41: Q8_0 W8 dense weight staging */
+    /* R42: cached mixer command buffer W8 slots (owner decodes, other
+       blocks reuse; slot_off reset for each recording) */
+    int w8_cache_mode; /* 0 off, 1 owner decode, 2 reuse */
+    uint32_t w8_slot_off;
     VkShaderModule sm_mm, sm_mm6, sm_mm6s, sm_mm80, sm_mm5, sm_mm3, sm_mmx4,
         sm_mmi3, sm_mmn4, sm_mmmx, sm_mm50, sm_mm20, sm_mmpt, sm_mmpp, sm_dm[3],
         sm_dv[3]; /* sm_mmx4 IQ4_XS, mmi3 IQ3_S, mmn4 IQ4_NL,

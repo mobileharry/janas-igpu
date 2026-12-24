@@ -224,6 +224,7 @@ struct janas_expert_cache {
      */
     struct janas_uring *pf_ring[2];
     uint8_t *pf_flag; /* per slot */
+    uint8_t *pin;     /* R42: per slot, held by the GPU's running layer */
     int32_t pf_slot[2][JANAS_EC_PF_MAX];
     size_t pf_n[2];
     uint32_t pf_layer[2];

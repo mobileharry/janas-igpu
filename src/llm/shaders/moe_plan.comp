@@ -14,7 +14,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U1 { uint v[]; };
@@ -71,15 +71,18 @@ void main()
        INV = U1(add(p.b, p.inv)), T1 = U1(add(p.b, p.t1)),
        T2 = U1(add(p.b, p.t2)), IND = U1(add(p.b, p.ind));
     U4 AT = U4(p.at);
-    for (uint e = lane; e <= p.ne; e += 64u)
+    for (uint e = lane; e <= p.ne; e += 256u)
         cnt[e] = 0u;
     if (lane < 4u)
         g1[lane] = g2[lane] = 0u;
     barrier();
+    /* R42: the pair counts in parallel (the old single-lane loop over np
+       pairs was ~20 ms a layer at 4,096 tokens) */
+    for (uint q = lane; q < np; q += 256u)
+        atomicAdd(cnt[min(PE.v[q], p.ne - 1u) + 1u], 1u);
+    barrier();
     if (lane == 0u) {
-        /* the counts, their running sums, the experts chosen in order */
-        for (uint q = 0u; q < np; q++)
-            cnt[min(PE.v[q], p.ne - 1u) + 1u]++;
+        /* the running sums, the experts chosen in order */
         uint m = 0u, n1 = 0u, n2 = 0u;
         for (uint e = 0u; e < p.ne; e++) {
             uint c = cnt[e + 1u];
@@ -102,11 +105,6 @@ void main()
         nd = m;
         tile1[m] = n1;
         tile2[m] = n2;
-        for (uint q = 0u; q < np; q++) {
-            uint r = fill[min(PE.v[q], p.ne - 1u)]++;
-            GT.v[r] = q / p.k;
-            INV.v[q] = r;
-        }
         /* a matvec's rows in its workgroups' y, a *_mmid's in x */
         bool r1 = p.w8on != 0u ? false : (p.s1 != 16u && p.s1 != 128u),
              r2 = p.s2 != 16u && p.s2 != 64u && p.s2 != 128u;
@@ -126,8 +124,14 @@ void main()
         }
     }
     barrier();
+    for (uint q = lane; q < np; q += 256u) {
+        uint r = atomicAdd(fill[min(PE.v[q], p.ne - 1u)], 1u);
+        GT.v[r] = q / p.k;
+        INV.v[q] = r;
+    }
+    barrier();
     /* an expert chosen a lane: its three entries and its tiles */
-    for (uint i = lane; i < nd; i += 64u) {
+    for (uint i = lane; i < nd; i += 256u) {
         uint e = ids[i], a = cnt[e], nv = cnt[e + 1u] - a;
         uvec4 w0 = AT.v[3u * e], w1 = AT.v[3u * e + 1u], w2 = AT.v[3u * e + 2u];
         uvec2 x = add(p.b, p.xg + a * p.nbd * 320u), z = uvec2(0u);

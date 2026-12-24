@@ -92,10 +92,14 @@ void main()
         sk = subgroupClusteredAdd(sk, 8u);
         float d = (CO.v[j * p.cc + 2u * kd + h * 128u + r] - sk) * beta;
         float sq = 0.0;
-        [[unroll]] for (uint i = 0; i < 16u; i++) {
-            float y = fma(d, kv[i / 4u][i % 4u], x[i]);
-            sq = fma(y, qv[i / 4u][i % 4u], sq);
-            x[i] = unpackHalf2x16(packHalf2x16(vec2(y, 0.0))).x;
+        [[unroll]] for (uint i = 0; i < 16u; i += 2u) {
+            float y0 = fma(d, kv[i / 4u][i % 4u], x[i]);
+            float y1 = fma(d, kv[i / 4u][i % 4u + 1u], x[i + 1u]);
+            sq = fma(y0, qv[i / 4u][i % 4u], sq);
+            sq = fma(y1, qv[i / 4u][i % 4u + 1u], sq);
+            vec2 rh = unpackHalf2x16(packHalf2x16(vec2(y0, y1)));
+            x[i] = rh.x;
+            x[i + 1u] = rh.y;
         }
         sq = subgroupClusteredAdd(sq, 8u);
         if (lane == 0u && j >= ar)

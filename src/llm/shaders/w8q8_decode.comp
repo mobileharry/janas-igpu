@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+/* Adapted from inferzero (Apache-2.0, Copyright the inferzero authors):
+   zero/kernels/decode.cl w8_decode_sb, Q8_0 PER32 layout (W8 schedule,
+   HSTR=8). See docs/INFERZERO-PORT.md. */
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Q8_0 dense matrix into the W8 layout: 16-row groups, per 256 values a
+// superblock of 16 words per row (8 blocks of 32 values, words k*16+lane
+// apart) and 8 f32 block scales per row.
+// 16 row-groups (256 rows) a workgroup, as inferzero's decode_w8_vb
+// (local x up to 256)
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint NV = 8;
+layout(constant_id = 1) const uint SG = 16;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U1W { uint v[]; };
+
+layout(push_constant) uniform P { uvec2 raw, wq, wh; uint rows, nb; } p;
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 15u;
+    uint g = gl_WorkGroupID.x * 16u + tid / 16u;
+    uint s = gl_WorkGroupID.y;
+    if (g * 16u >= p.rows)
+        return;
+    uint r = g * 16u + lane;
+    /* a partial last group repeats its last row; the product writes only
+       rows < p.rows, so the padding lanes' results are discarded */
+    r = min(r, p.rows - 1u);
+    U1 R = U1(p.raw);
+    U1W W = U1W(p.wq);
+    U1W H = U1W(p.wh);
+    uint wbase = (g * p.nb + s) * 1024u;
+    uint hbase = (g * p.nb + s) * 128u;
+    uint rbase = (r * p.nb + s) * 272u;
+    /* two 34-byte blocks are 68 bytes (17 whole words): read pairs, so
+       every word is inside the matrix and aligned */
+    for (uint pair = 0; pair < 4u; pair++) {
+        uint w0 = (rbase + pair * 68u) >> 2u;
+        uint ib = pair * 2u;
+        float d0 = unpackHalf2x16(R.v[w0] & 0xffffu).x;
+        float d1 = unpackHalf2x16(R.v[w0 + 8u] >> 16u).x;
+        uint ww0[8], ww1[8];
+        [[unroll]] for (uint k = 0; k < 8u; k++) {
+            ww0[k] = (R.v[w0 + k] >> 16u) | (R.v[w0 + k + 1u] << 16u);
+            ww1[k] = R.v[w0 + 9u + k];
+        }
+        uint wo0 = wbase + pair * 256u + lane;
+        uint wo1 = wo0 + 128u;
+        [[unroll]] for (uint k = 0; k < 8u; k++) {
+            W.v[wo0 + k * 16u] = ww0[k];
+            W.v[wo1 + k * 16u] = ww1[k];
+        }
+        H.v[hbase + ib * 16u + lane] = floatBitsToUint(d0);
+        H.v[hbase + (ib + 1u) * 16u + lane] = floatBitsToUint(d1);
+    }
+}

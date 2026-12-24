@@ -1,0 +1,103 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+/* Adapted from inferzero (Apache-2.0, Copyright the inferzero authors):
+   zero/kernels/gemm.cl QTYPE 8 (Q8_0) DP4a tile, TP=8 token batches,
+   16-lane subgroup rows. Uses janas's blocks-of-32 activation layout.
+   See docs/INFERZERO-PORT.md. */
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+layout(local_size_x = 16) in;
+layout(constant_id = 0) const uint NV = 8;
+layout(constant_id = 1) const uint SG = 16;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+// wq: W8 weight words; wh: W8 header f32 scales; x: janas q32 activation
+// layout (80 words a 256 block: 8 groups of 8 words, 16 sum words, 8 f32
+// scales); y: row r of vector v at y[v * ys + r]; q2off: bytes from x to its
+// residual pass, 0 when one pass
+layout(push_constant) uniform P {
+    uvec2 wq, wh, x, y;
+    uint rows, nb, nv, xs, ys, q2off;
+} p;
+
+uvec2 addv(uvec2 a, uint o)
+{
+    uint c, lo = uaddCarry(a.x, o, c);
+    return uvec2(lo, a.y + c);
+}
+
+void main()
+{
+    uint lane = gl_SubgroupInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint v0 = gl_WorkGroupID.y * 16u;
+    if (v0 >= p.nv)
+        return;
+    uint r = g * 16u + lane;
+    uint rw = min(r, p.rows - 1u);
+    U1 W = U1(p.wq);
+    U1 H = U1(p.wh);
+    F Y = F(p.y);
+    float acc[16];
+    [[unroll]] for (uint i = 0; i < 16u; i++)
+        acc[i] = 0.0f;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+        U1 X = U1(pass == 0u ? p.x : addv(p.x, p.q2off));
+        for (uint s = 0; s < p.nb; s++) {
+            uint wbase = (g * p.nb + s) * 1024u;
+            uint hbase = (g * p.nb + s) * 128u;
+            for (uint j = 0; j < 4u; j++) {
+                int lo[8], hi[8];
+                [[unroll]] for (uint k = 0; k < 8u; k++) {
+                    lo[k] = int(W.v[wbase + j * 256u + k * 16u + lane]);
+                    hi[k] = int(W.v[wbase + j * 256u + 128u + k * 16u + lane]);
+                }
+                float dlo = uintBitsToFloat(H.v[hbase + (2u * j) * 16u + lane]);
+                float dhi = uintBitsToFloat(
+                    H.v[hbase + (2u * j + 1u) * 16u + lane]);
+                uint g0 = 2u * j, g1 = 2u * j + 1u;
+                [[unroll]] for (uint mg = 0; mg < 16u; mg += 8u) {
+                    uint aw[8], ab[8];
+                    int c0[8], c1[8];
+                    [[unroll]] for (uint q = 0; q < 8u; q++) {
+                        uint v = min(v0 + mg + q, p.nv - 1u);
+                        uint base = (v * p.xs + s) * 80u;
+                        ab[q] = base;
+                        aw[q] = lane < 8u ? X.v[base + 8u * g0 + lane]
+                                          : X.v[base + 8u * g1 + (lane - 8u)];
+                        c0[q] = 0;
+                        c1[q] = 0;
+                    }
+                    [[unroll]] for (uint w = 0; w < 8u; w++)
+                        [[unroll]] for (uint q = 0; q < 8u; q++) {
+                            uint al = subgroupBroadcast(aw[q], w);
+                            uint ah = subgroupBroadcast(aw[q], w + 8u);
+                            c0[q] += dotPacked4x8EXT(lo[w], int(al));
+                            c1[q] += dotPacked4x8EXT(hi[w], int(ah));
+                        }
+                    [[unroll]] for (uint q = 0; q < 8u; q++) {
+                        float scl =
+                            uintBitsToFloat(X.v[ab[q] + 72u + g0]);
+                        float sch = uintBitsToFloat(X.v[ab[q] + 72u + g1]);
+                        acc[mg + q] += (scl * dlo) * float(c0[q]) +
+                                      (sch * dhi) * float(c1[q]);
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint q = 0; q < 16u; q++) {
+        uint v = v0 + q;
+        if (r < p.rows && v < p.nv)
+            Y.v[v * p.ys + r] = acc[q];
+    }
+}

@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// R43: the work range for kv_block.comp, the row-major cache's copy into
+// inferzero attn_q8's 16-key block layout. One invocation a call, before
+// kv_block: state holds [owner, covered, start block, end block]. A new
+// layer (owner changed, the scratch was its previous layer's) copies the
+// whole prefix 0 .. pos0 + n; the same layer's next block copies only what
+// the previous block left (pos0 .. pos0 + n).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+layout(push_constant) uniform P {
+    uvec2 state, pos;
+    uint owner, n, cap;
+} p;
+
+void main()
+{
+    U ST = U(p.state);
+    uint pos0 = RP(p.pos).v[0];
+    uint end = pos0 + p.n;
+    if (end > p.cap)
+        end = p.cap;
+    uint old_owner = ST.v[0], covered = ST.v[1];
+    uint start = (old_owner == p.owner && covered <= p.cap) ? covered : 0u;
+    uint cov = covered;
+    if (old_owner != p.owner || end > covered)
+        cov = old_owner == p.owner && end < covered ? covered : end;
+    if (start >= end) {
+        ST.v[2] = 0xffffffffu;
+        ST.v[3] = 0u;
+    } else {
+        ST.v[2] = start / 16u;
+        ST.v[3] = (end - 1u) / 16u;
+    }
+    ST.v[0] = p.owner;
+    ST.v[1] = cov;
+}

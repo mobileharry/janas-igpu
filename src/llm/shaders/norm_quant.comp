@@ -33,7 +33,7 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uvec2 q256b, q32b; uint d; float eps, os, ps; uint det; } p;
+layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uvec2 q256b, q32b; uvec2 gate; uint d; float eps, os, ps; uint det, gs; } p;
 
 /* The workgroup's sum: each subgroup's in one operation, then the
    subgroups' in a fixed order. */
@@ -198,6 +198,12 @@ void main()
         if (p.ps != 0.0) /* Gemma 4's router: times 1 / sqrt(d) first */
             vs = vs * p.ps;
         v = vs * Wt.v[e];
+    }
+    if (set(p.gate)) {
+        /* R43: attention output gated as attn_merge.comp does, then the
+           same Q8_K quantization (inferzero attn_gate_quant's epilogue) */
+        float gv = F(p.gate).v[j * p.gs + e];
+        v *= 1.0 / (1.0 + exp(-gv));
     }
     if (set(p.xn))
         F(p.xn).v[xo0 + e] = v;

@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Attention of a prompt block in 16-key tiles, copied from inferzero
+// zero/kernels/ops_attn.cl attn_q8 (Qwen4's GQA 8 = HS 4 x NSP 2, TPW 16
+// tokens a work-group, double-buffered K/V tiles in shared memory, 16-key
+// blocks, online softmax in the log2 domain, P quantized to 8 bits against
+// the tile's bound and dotted with V on DP4a). The KV cache is Janas's
+// row-major 8-bit rows (a key a row of hd bytes, scales per key), so the
+// tile is gathered from those rows into the same shared-memory layouts
+// attn_q8 uses: K as [word][key] uints, V as [dim][key] bytes. QSA masks
+// (a bit a block of qr keys, ix_select.comp) select keys in the tile; with
+// qmw 0 every key up to the query's position is kept.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512) in;
+
+/* inferzero's attn_q8 geometry: 4 q heads a sub-group, 2 sub-groups a
+   token, 16 tokens and 512 threads a work-group */
+const uint HPG = 8u, HS = 4u, NSP = 2u, TPW = 16u;
+const uint HD = 256u, KW = 64u, KC = 4u, DPL = 16u, BLK_U = 1024u;
+const float M_LOG2E_F = 1.44269504088896341;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer B4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WF { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, ks, vs, out_, mask, pos;
+    uint n_head, n_kv, hd, cap, qs, qmw, qr, window, n;
+    float scale;
+} p;
+
+uvec4 tile_pack_p(int q, uint lane)
+{
+    uint x = (uint(q & 0xFF)) << (8u * (lane & 3u));
+    x |= subgroupShuffleXor(x, 1u);
+    x |= subgroupShuffleXor(x, 2u);
+    return uvec4(subgroupShuffle(x, 0u), subgroupShuffle(x, 4u),
+                 subgroupShuffle(x, 8u), subgroupShuffle(x, 12u));
+}
+
+void main()
+{
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % 16u;
+    uint sg = lid / 16u;
+    uint g = gl_WorkGroupID.y;
+    uint tgrp = gl_WorkGroupID.x;
+    uint tl = sg / NSP;
+    uint hh = sg % NSP;
+    uint m = tgrp * TPW + tl;
+    uint M_valid = p.n;
+    bool act_ok = m < M_valid;
+    uint pos0 = RP(p.pos).v[0];
+    uint pos = pos0 + m;
+    uint first = pos0 + tgrp * TPW;
+    uint last = pos0 + min(M_valid - 1u, tgrp * TPW + TPW - 1u);
+    uint lo = (p.window > 0u && pos >= p.window) ? pos - p.window + 1u : 0u;
+    uint hi = pos;
+    uint h0 = g * HPG + hh * HS;
+
+    RP QW = RP(p.q);
+    R Q = R(p.q);
+    B4 KC4 = B4(p.kc), VC4 = B4(p.vc);
+    R KS = R(p.ks), VS = R(p.vs);
+    RP MK = RP(p.mask);
+    WF O = WF(p.out_);
+    uint nw = HD / 4u;
+    uint qw[HS][KC];
+    float qs[HS];
+    [[unroll]] for (uint r = 0u; r < HS; r++) {
+        uint qo = m * p.qs + (h0 + r) * HD;
+        [[unroll]] for (uint c = 0u; c < KC; c++)
+            qw[r][c] = act_ok ? QW.v[qo + c * 16u + lane] : 0u;
+        qs[r] = act_ok ? Q.v[qo + nw] * M_LOG2E_F : 0.0;
+    }
+
+    float o[HS][DPL], mx[HS], lp[HS], pk[HS], pb[HS], sacc[HS];
+    [[unroll]] for (uint r = 0u; r < HS; r++) {
+        mx[r] = -1.0 / 0.0;
+        lp[r] = 0.0;
+        [[unroll]] for (uint i = 0u; i < DPL; i++)
+            o[r][i] = 0.0;
+    }
+
+    uint cap = p.cap, nbc = (cap + 15u) / 16u; /* 16-key blocks a KV head */
+    uint b_first = 0u;
+    if (p.window > 0u) {
+        uint f0 = first >= p.window ? first - p.window + 1u : 0u;
+        b_first = f0 / 16u;
+    }
+    uint b_last = last / 16u;
+
+    /* R43: K read directly from the row-major cache, four words a lane
+       (uvec4); V from kv_block.comp's block-layout scratch, a dim's 16 key
+       bytes as one uvec4. No shared tile and no barriers. */
+    for (uint b = b_first; b <= b_last; b++) {
+        uint t0 = b * 16u;
+        if (!act_ok || t0 > hi || t0 + 15u < lo)
+            continue;
+        uint kkey = t0 + lane;
+        bool keep = true;
+        if (p.qmw != 0u && p.qr != 0u) {
+            uint tail = ((pos + 1u) / p.qr) * p.qr;
+            if (kkey < tail) {
+                uint blk = kkey / p.qr;
+                uint wd = MK.v[m * p.qmw + (blk >> 5u)];
+                keep = ((wd >> (blk & 31u)) & 1u) != 0u;
+            }
+        }
+        bool valid = kkey <= hi && kkey >= lo && keep;
+        if (!subgroupAny(valid))
+            continue;
+        /* scores: lane = key, q words broadcast from lane w */
+        int acc[HS];
+        [[unroll]] for (uint r = 0u; r < HS; r++)
+            acc[r] = 0;
+        uint krow4 = (g * cap + t0 + lane) * 16u;
+        [[unroll]] for (uint c = 0u; c < KC; c++)
+            [[unroll]] for (uint wq = 0u; wq < 4u; wq++) {
+                const uvec4 k4 = KC4.v[krow4 + c * 4u + wq];
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                    const uint w = wq * 4u + e;
+                    const uint kw = e == 0u ? k4.x : e == 1u ? k4.y
+                                   : e == 2u ? k4.z : k4.w;
+                    [[unroll]] for (uint r = 0u; r < HS; r++)
+                        acc[r] += dotPacked4x8EXT(
+                            int(subgroupShuffle(qw[r][c], w)), int(kw));
+                }
+            }
+        float ksf = 0.0;
+        if (kkey < cap)
+            ksf = KS.v[g * cap + kkey] * p.scale;
+        [[unroll]] for (uint r = 0u; r < HS; r++)
+            sacc[r] = float(acc[r]) * qs[r] * ksf;
+        /* online softmax step over the tile */
+        [[unroll]] for (uint r = 0u; r < HS; r++) {
+            float sv = valid ? sacc[r] : -1.0 / 0.0;
+            float tm = subgroupMax(sv);
+            if (tm > mx[r]) {
+                float corr = exp2(mx[r] - tm);
+                lp[r] *= corr;
+                [[unroll]] for (uint i = 0u; i < DPL; i++)
+                    o[r][i] *= corr;
+                mx[r] = tm;
+            }
+            pk[r] = valid ? exp2(sv - mx[r]) : 0.0;
+            lp[r] += pk[r];
+            pb[r] = exp2(tm - mx[r]);
+        }
+        /* P quantized against the bound, P . V on DP4a */
+        float vsf = 0.0;
+        if (kkey < cap)
+            vsf = VS.v[g * cap + kkey];
+        float vs = valid ? vsf : 0.0;
+        float vmt = subgroupMax(vs);
+        uvec4 pw[HS];
+        float ps[HS];
+        [[unroll]] for (uint r = 0u; r < HS; r++) {
+            float pmv = pb[r] * vmt;
+            float invv = pmv > 7.888609052210118e-31 ? 127.0 / pmv : 0.0;
+            precise float qf = roundEven(pk[r] * vs * invv);
+            pw[r] = tile_pack_p(int(clamp(qf, 0.0, 127.0)), lane);
+            ps[r] = pmv * (1.0 / 127.0);
+        }
+        uint vblk4 = (g * nbc + b) * 256u;
+        [[unroll]] for (uint i = 0u; i < DPL; i++) {
+            uint dim = 16u * i + lane;
+            uvec4 v = VC4.v[vblk4 + dim];
+            int a[HS];
+            [[unroll]] for (uint r = 0u; r < HS; r++)
+                a[r] = dotPacked4x8EXT(int(pw[r].x), int(v.x));
+            [[unroll]] for (uint r = 0u; r < HS; r++)
+                a[r] += dotPacked4x8EXT(int(pw[r].y), int(v.y));
+            [[unroll]] for (uint r = 0u; r < HS; r++)
+                a[r] += dotPacked4x8EXT(int(pw[r].z), int(v.z));
+            [[unroll]] for (uint r = 0u; r < HS; r++)
+                a[r] += dotPacked4x8EXT(int(pw[r].w), int(v.w));
+            [[unroll]] for (uint r = 0u; r < HS; r++)
+                o[r][i] = fma(float(a[r]), ps[r], o[r][i]);
+        }
+    }
+    if (act_ok) {
+        [[unroll]] for (uint r = 0u; r < HS; r++) {
+            float lsum = subgroupAdd(lp[r]);
+            float inv = lsum > 0.0 ? 1.0 / lsum : 0.0;
+            uint dst = (m * p.n_head + h0 + r) * p.hd + lane;
+            [[unroll]] for (uint i = 0u; i < DPL; i++)
+                O.v[dst + 16u * i] = o[r][i] * inv;
+        }
+    }
+}

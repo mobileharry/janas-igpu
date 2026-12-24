@@ -94,10 +94,13 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     }
     janas_g_compute_barrier(g);
     struct push_ixc pc = {
-        .r = r, .keep = keep, .nbs = t->ix_nbs, .ls = t->ix_ls};
+        .r = r, .keep = keep, .nbs = t->ix_nbs, .ls = t->ix_ls,
+        .mw = janas_gt_att_q8_on() && t->o_ixmask ? t->ix_mw : 0u};
     janas_g_push_addr(pc.sc, B + t->o_ixsc);
     janas_g_push_addr(pc.list, B + t->o_ixlist);
     janas_g_push_addr(pc.pos, POS);
+    if (pc.mw)
+        janas_g_push_addr(pc.mask, B + t->o_ixmask);
     janas_gt_bind(g, bound, t->p_ixc);
     janas_gt_push(g, &pc, sizeof(pc));
     g->vkCmdDispatch(g->cb, 1, n, 1);

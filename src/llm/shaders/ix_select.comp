@@ -21,8 +21,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RU { uint v[]; };
 
 layout(push_constant) uniform P {
-    uvec2 sc, list, pos;
-    uint r, keep, nbs, ls;
+    uvec2 sc, list, pos, mask;
+    uint r, keep, nbs, ls, mw;
 } p;
 
 shared uint hist[256];
@@ -51,9 +51,26 @@ void main()
 {
     uint t = gl_LocalInvocationID.x, j = gl_WorkGroupID.y;
     uint pp = RU(p.pos).v[0] + j, blocks = (pp + 1u) / p.r;
-    W L = W(p.list);
-    uint lo = j * p.ls;
+    W L = W(p.list), MK = W(p.mask);
+    uint lo = j * p.ls, mo = j * p.mw;
+    /* R43: the block mask attn_q8 reads (bit b = block b of r keys);
+       the words of this token's blocks cleared first, then the selected
+       blocks set (the tail block is always kept by the reader) */
+    uint mnw = (blocks + 31u) / 32u;
+    bool mkon = p.mw != 0u;
+    if (mkon) {
+        for (uint w = t; w < mnw; w += 256u)
+            MK.v[mo + w] = 0u;
+        memoryBarrier();
+        barrier();
+    }
     if (blocks <= p.keep) {
+        if (mkon)
+            for (uint w = t; w < mnw; w += 256u) {
+                uint rem = blocks - w * 32u;
+                MK.v[mo + w] =
+                    rem >= 32u ? 0xffffffffu : ((1u << rem) - 1u);
+            }
         for (uint i = t; i <= pp; i += 256u)
             L.v[lo + 1u + i] = i;
         if (t == 0u)
@@ -115,9 +132,12 @@ void main()
         bool take = in_ && (u > th || (eq == 1u && eqx < equal));
         uint sel_tot;
         uint sx = scan(t, take ? 1u : 0u, sel_tot) + sel_base;
-        if (take)
+        if (take) {
             for (uint k = 0; k < p.r; k++)
                 L.v[lo + 1u + sx * p.r + k] = b * p.r + k;
+            if (mkon)
+                atomicOr(MK.v[mo + (b >> 5u)], 1u << (b & 31u));
+        }
         eq_base += eq_tot;
         sel_base += sel_tot;
     }

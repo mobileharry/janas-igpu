@@ -131,7 +131,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     pn.noxn = use_upmix ? 1u : 0u;
     janas_gt_bind(g, bound, t->p_hn);
     janas_gt_push(g, &pn, sizeof(pn));
-    g->vkCmdDispatch(g->cb, hc, n, 1);
+    g->vkCmdDispatch(g->cb, 1, n, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_HCN);
     /* the gates' low rank: down / hc, its SiLU and bf16; up; and inject

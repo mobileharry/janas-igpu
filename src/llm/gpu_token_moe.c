@@ -1127,7 +1127,7 @@ static int seg_step(struct janas_gpu *g, struct janas_gpu_tok *t,
        whole, the rows of the experts the card's tier lacked never computed
        (on a card with memory of its own the top token was the CPU's at 4
        positions of 60) */
-    int split = s != 0;
+    int split = s != 0 && !(t->moe_joined && t->join_rec);
     VkCommandBuffer *a = &seg[2 * s], *b = &seg[2 * s + 1];
     double r0 = gt_now();
     int dep = seg_nch_dep(md, n, s);
@@ -1652,7 +1652,7 @@ static int seg_prepare(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (t->cp_pending || t->pend_nc)
         return 1; /* a copy or CPU experts still wait between submissions */
     (void)ahead; /* R42: the layer batch prefetches after its GPU submit */
-    int split = s != 0;
+    int split = s != 0 && !(t->moe_joined && t->join_rec);
     VkCommandBuffer *a = &seg[2 * s], *b = &seg[2 * s + 1];
     double r0 = gt_now();
     int dep = seg_nch_dep(md, n, s);

@@ -20,7 +20,7 @@
 /* The push constants of each shader, laid out as its GLSL block. */
 struct push_nq {
     uint32_t x[2], add[2], w[2], xo[2], q256[2], q32[2], xn[2];
-    uint32_t q256b[2], q32b[2];
+    uint32_t q256b[2], q32b[2], gate[2];
     uint32_t d;
     float eps;
     float os; /* x + add times os (0: as it is), Gemma 4's output scale */
@@ -28,6 +28,7 @@ struct push_nq {
     /* 0: the CPU's rms_norm and janas_q8k_quantize, bit for bit; 1: the
        deterministic quantization (an activation, janas_q8k_quantize_det) */
     uint32_t det;
+    uint32_t gs; /* gate floats a token (0: no gate) */
 };
 struct push_qk {
     uint32_t qkv[2], qn[2], kn[2], rope[2], kc[2], vc[2], ks[2], vs[2];
@@ -199,12 +200,33 @@ struct push_ixs {
     uint32_t nh, d, r, keep, nbs, qs, n;
 };
 struct push_ixc {
-    uint32_t sc[2], list[2], pos[2];
-    uint32_t r, keep, nbs, ls;
+    uint32_t sc[2], list[2], pos[2], mask[2];
+    uint32_t r, keep, nbs, ls, mw;
 };
+/* R43: the prompt attention of a block in 16-key tiles (attn_q8.comp,
+   inferzero's attn_q8 for HPG 8, hd 256, TPW 16, NSP 2) */
+struct push_aq {
+    uint32_t q[2], kc[2], vc[2], ks[2], vs[2], out_[2], mask[2], pos[2];
+    uint32_t n_head, n_kv, hd, cap, qs, qmw, qr, window, n;
+    float scale;
+};
+/* R43: the row-major cache's copy into attn_q8's 16-key block layout
+   (kv_state.comp: the range; kv_block.comp: the transposition) */
+struct push_kvs {
+    uint32_t state[2], pos[2];
+    uint32_t owner, n, cap;
+};
+struct push_kvb {
+    uint32_t vc[2], ov[2], state[2];
+    uint32_t nkv, cap, hd;
+};
+int janas_gt_att_q8_on(void);
 int janas_gt_wait(struct janas_gpu *g);
 _Static_assert(sizeof(struct push_ngg) <= JANAS_G_PUSH_BYTES, "push size");
 _Static_assert(sizeof(struct push_at) <= JANAS_G_PUSH_BYTES, "push size");
+_Static_assert(sizeof(struct push_aq) <= JANAS_G_PUSH_BYTES, "push size");
+_Static_assert(sizeof(struct push_kvs) <= JANAS_G_PUSH_BYTES, "push size");
+_Static_assert(sizeof(struct push_kvb) <= JANAS_G_PUSH_BYTES, "push size");
 /* The attention's positions a run (attn_decode.comp C), and the shapes its
    shared memory takes: the query heads of a KV head times hd, and times a
    run. */
@@ -377,6 +399,15 @@ struct janas_gpu_tok {
     VkShaderModule sm_att;
     VkPipeline p_att;
     uint32_t att_t;
+    /* R43: the long-block attention in 16-key tiles (attn_q8.comp) for
+       qwen4exp's shape: HPG 8, hd 256, eight-bit K/V */
+    VkShaderModule sm_aq;
+    VkPipeline p_aq;
+    VkShaderModule sm_kvs, sm_kvb;
+    VkPipeline p_kvs, p_kvb;
+    /* R43: attn_q8's V block-layout scratch and float output, carved from
+       o_part after the QSA scores it may share; and the range state */
+    size_t o_aqv, o_aqout, o_aqstate;
     uint32_t at_g[2];
     uint32_t at_hd[2]; /* and the head's numbers of each kind */
     int gelu;          /* the feed-forward's activation: md's */
@@ -534,8 +565,8 @@ struct janas_gpu_tok {
        every block for each token (nbs a token), the positions each attends
        to (ls words a token), the runs that take them; its shaders
        (gpu_token_qsa.c) */
-    size_t o_ixq, o_ixk, o_ixrope, o_ixsc, o_ixlist;
-    uint32_t ix_nbs, ix_ls, ix_runs;
+    size_t o_ixq, o_ixk, o_ixrope, o_ixsc, o_ixlist, o_ixmask;
+    uint32_t ix_nbs, ix_ls, ix_runs, ix_mw;
     VkShaderModule sm_ixp, sm_ixl, sm_ixs, sm_ixc, sm_ixs8;
     VkPipeline p_ixp, p_ixl, p_ixs, p_ixc, p_ixs8;
 };

@@ -63,129 +63,132 @@ bool set2(uvec2 a) { return a.x != 0u || a.y != 0u; }
 
 void main()
 {
-    uint t = gl_LocalInvocationID.x, c = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
-    uint d = p.d, o = (j * p.hc + c) * d;
+    uint t = gl_LocalInvocationID.x, j = gl_WorkGroupID.y;
+    uint d = p.d;
     F X = F(p.res), Wt = F(p.w);
     bool hasxb = p.xb.x != 0u || p.xb.y != 0u;
     bool add = p.add != 0u;
     F O = F(p.out_), I = F(p.inj_);
-    float wadd = 0.0;
-    if (add)
-        wadd = 2.0 / (1.0 + exp(-I.v[j * p.hc + c] / float(p.hc)));
-    if (d == 2048u && !hasxb) {
-        float v0 = X.v[o + t], v1 = X.v[o + t + 256u],
-              v2 = X.v[o + t + 512u], v3 = X.v[o + t + 768u],
-              v4 = X.v[o + t + 1024u], v5 = X.v[o + t + 1280u],
-              v6 = X.v[o + t + 1536u], v7 = X.v[o + t + 1792u];
-        if (add) {
-            uint ob = j * d + t;
-            v0 += O.v[ob] * wadd; v1 += O.v[ob + 256u] * wadd;
-            v2 += O.v[ob + 512u] * wadd; v3 += O.v[ob + 768u] * wadd;
-            v4 += O.v[ob + 1024u] * wadd; v5 += O.v[ob + 1280u] * wadd;
-            v6 += O.v[ob + 1536u] * wadd; v7 += O.v[ob + 1792u] * wadd;
-            X.v[o + t] = v0; X.v[o + t + 256u] = v1;
-            X.v[o + t + 512u] = v2; X.v[o + t + 768u] = v3;
-            X.v[o + t + 1024u] = v4; X.v[o + t + 1280u] = v5;
-            X.v[o + t + 1536u] = v6; X.v[o + t + 1792u] = v7;
-        }
-        float ss = 0.0;
-        ss += v0 * v0; ss += v1 * v1; ss += v2 * v2; ss += v3 * v3;
-        ss += v4 * v4; ss += v5 * v5; ss += v6 * v6; ss += v7 * v7;
-        ss = wg_sum(ss);
-        precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
-        bool noxn = p.noxn != 0u;
-        if (noxn && t == 0u)
-            F(p.rinv).v[j * p.hc + c] = sc;
-        W XN = W(p.xn);
-        uint w0 = c * d + t;
-        precise float r0 = v0 * sc; float q0 = r0 * Wt.v[w0];
-        precise float r1 = v1 * sc; float q1 = r1 * Wt.v[w0 + 256u];
-        precise float r2 = v2 * sc; float q2 = r2 * Wt.v[w0 + 512u];
-        precise float r3 = v3 * sc; float q3 = r3 * Wt.v[w0 + 768u];
-        precise float r4 = v4 * sc; float q4 = r4 * Wt.v[w0 + 1024u];
-        precise float r5 = v5 * sc; float q5 = r5 * Wt.v[w0 + 1280u];
-        precise float r6 = v6 * sc; float q6 = r6 * Wt.v[w0 + 1536u];
-        precise float r7 = v7 * sc; float q7 = r7 * Wt.v[w0 + 1792u];
-        if (!noxn) {
-            XN.v[o + t] = q0;
-            XN.v[o + t + 256u] = q1;
-            XN.v[o + t + 512u] = q2;
-            XN.v[o + t + 768u] = q3;
-            XN.v[o + t + 1024u] = q4;
-            XN.v[o + t + 1280u] = q5;
-            XN.v[o + t + 1536u] = q6;
-            XN.v[o + t + 1792u] = q7;
-        }
-        if (set2(p.q32)) {
-            U Q32 = U(p.q32);
-            float vals[8] = float[8](q0, q1, q2, q3, q4, q5, q6, q7);
-            uint nb = d / 256u, vbase = j * p.hc + c;
-            /* all eight chunks' maxima first: one barrier, not three a
-               chunk; the sums' arrays written meanwhile, read after the
-               second */
-            [[unroll]] for (uint b = 0u; b < 8u; b++) {
-                float mc = subgroupClusteredMax(abs(vals[b]), 8u);
-                if (t % 8u == 0u)
-                    m8[b * 32u + t / 8u] = mc;
+    /* R43: one workgroup a token, all HC streams in turn (inferzero
+       hc_norm_quant's work-group shape; one dispatch for every stream) */
+    for (uint c = 0u; c < p.hc; c++) {
+        uint o = (j * p.hc + c) * d;
+        float wadd = 0.0;
+        if (add)
+            wadd = 2.0 / (1.0 + exp(-I.v[j * p.hc + c] / float(p.hc)));
+        if (d == 2048u && !hasxb) {
+            float v0 = X.v[o + t], v1 = X.v[o + t + 256u],
+                  v2 = X.v[o + t + 512u], v3 = X.v[o + t + 768u],
+                  v4 = X.v[o + t + 1024u], v5 = X.v[o + t + 1280u],
+                  v6 = X.v[o + t + 1536u], v7 = X.v[o + t + 1792u];
+            if (add) {
+                uint ob = j * d + t;
+                v0 += O.v[ob] * wadd; v1 += O.v[ob + 256u] * wadd;
+                v2 += O.v[ob + 512u] * wadd; v3 += O.v[ob + 768u] * wadd;
+                v4 += O.v[ob + 1024u] * wadd; v5 += O.v[ob + 1280u] * wadd;
+                v6 += O.v[ob + 1536u] * wadd; v7 += O.v[ob + 1792u] * wadd;
+                X.v[o + t] = v0; X.v[o + t + 256u] = v1;
+                X.v[o + t + 512u] = v2; X.v[o + t + 768u] = v3;
+                X.v[o + t + 1024u] = v4; X.v[o + t + 1280u] = v5;
+                X.v[o + t + 1536u] = v6; X.v[o + t + 1792u] = v7;
             }
-            barrier();
-            uint l = t / 32u;
-            [[unroll]] for (uint b = 0u; b < 8u; b++) {
-                float vv = vals[b];
-                float m32 = max(max(m8[b * 32u + 4u * l],
-                                    m8[b * 32u + 4u * l + 1u]),
-                                max(m8[b * 32u + 4u * l + 2u],
-                                    m8[b * 32u + 4u * l + 3u]));
-                precise float d32 = m32 * 0.007874015718698502;
-                float id32 = d32 <= 0.0 ? 0.0 : recip_det(d32);
-                precise float qf = roundEven(vv * id32);
-                int qi = int(clamp(qf, -127.0, 127.0));
-                uint wb = subgroupClusteredOr(
-                    (uint(qi) & 0xffu) << (8u * (t % 4u)), 4u);
-                uint base = (vbase * nb + b) * 80u;
-                if (t % 4u == 0u)
-                    Q32.v[base + t / 4u] = wb;
-                int cb = subgroupClusteredAdd(qi, 8u);
-                if (t % 8u == 0u)
-                    s8[b * 32u + t / 8u] = cb;
+            float ss = 0.0;
+            ss += v0 * v0; ss += v1 * v1; ss += v2 * v2; ss += v3 * v3;
+            ss += v4 * v4; ss += v5 * v5; ss += v6 * v6; ss += v7 * v7;
+            ss = wg_sum(ss);
+            precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
+            bool noxn = p.noxn != 0u;
+            if (noxn && t == 0u)
+                F(p.rinv).v[j * p.hc + c] = sc;
+            W XN = W(p.xn);
+            uint w0 = c * d + t;
+            precise float r0 = v0 * sc; float q0 = r0 * Wt.v[w0];
+            precise float r1 = v1 * sc; float q1 = r1 * Wt.v[w0 + 256u];
+            precise float r2 = v2 * sc; float q2 = r2 * Wt.v[w0 + 512u];
+            precise float r3 = v3 * sc; float q3 = r3 * Wt.v[w0 + 768u];
+            precise float r4 = v4 * sc; float q4 = r4 * Wt.v[w0 + 1024u];
+            precise float r5 = v5 * sc; float q5 = r5 * Wt.v[w0 + 1280u];
+            precise float r6 = v6 * sc; float q6 = r6 * Wt.v[w0 + 1536u];
+            precise float r7 = v7 * sc; float q7 = r7 * Wt.v[w0 + 1792u];
+            if (!noxn) {
+                XN.v[o + t] = q0;
+                XN.v[o + t + 256u] = q1;
+                XN.v[o + t + 512u] = q2;
+                XN.v[o + t + 768u] = q3;
+                XN.v[o + t + 1024u] = q4;
+                XN.v[o + t + 1280u] = q5;
+                XN.v[o + t + 1536u] = q6;
+                XN.v[o + t + 1792u] = q7;
             }
-            barrier();
-            if (t < 64u) {
-                uint bb = t / 8u, blk = t % 8u;
-                int sb0 = s8[bb * 32u + 4u * blk] +
-                          s8[bb * 32u + 4u * blk + 1u],
-                    sb1 = s8[bb * 32u + 4u * blk + 2u] +
-                          s8[bb * 32u + 4u * blk + 3u];
-                uint base = (vbase * nb + bb) * 80u;
-                Q32.v[base + 64u + blk] =
-                    (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
-                precise float dt =
-                    max(max(m8[bb * 32u + 4u * blk],
-                            m8[bb * 32u + 4u * blk + 1u]),
-                        max(m8[bb * 32u + 4u * blk + 2u],
-                            m8[bb * 32u + 4u * blk + 3u])) *
-                    0.007874015718698502;
-                Q32.v[base + 72u + blk] = floatBitsToUint(dt);
+            if (set2(p.q32)) {
+                U Q32 = U(p.q32);
+                float vals[8] = float[8](q0, q1, q2, q3, q4, q5, q6, q7);
+                uint nb = d / 256u, vbase = j * p.hc + c;
+                [[unroll]] for (uint b = 0u; b < 8u; b++) {
+                    float mc = subgroupClusteredMax(abs(vals[b]), 8u);
+                    if (t % 8u == 0u)
+                        m8[b * 32u + t / 8u] = mc;
+                }
+                barrier();
+                uint l = t / 32u;
+                [[unroll]] for (uint b = 0u; b < 8u; b++) {
+                    float vv = vals[b];
+                    float m32 = max(max(m8[b * 32u + 4u * l],
+                                        m8[b * 32u + 4u * l + 1u]),
+                                    max(m8[b * 32u + 4u * l + 2u],
+                                        m8[b * 32u + 4u * l + 3u]));
+                    precise float d32 = m32 * 0.007874015718698502;
+                    float id32 = d32 <= 0.0 ? 0.0 : recip_det(d32);
+                    precise float qf = roundEven(vv * id32);
+                    int qi = int(clamp(qf, -127.0, 127.0));
+                    uint wb = subgroupClusteredOr(
+                        (uint(qi) & 0xffu) << (8u * (t % 4u)), 4u);
+                    uint base = (vbase * nb + b) * 80u;
+                    if (t % 4u == 0u)
+                        Q32.v[base + t / 4u] = wb;
+                    int cb = subgroupClusteredAdd(qi, 8u);
+                    if (t % 8u == 0u)
+                        s8[b * 32u + t / 8u] = cb;
+                }
+                barrier();
+                if (t < 64u) {
+                    uint bb = t / 8u, blk = t % 8u;
+                    int sb0 = s8[bb * 32u + 4u * blk] +
+                              s8[bb * 32u + 4u * blk + 1u],
+                        sb1 = s8[bb * 32u + 4u * blk + 2u] +
+                              s8[bb * 32u + 4u * blk + 3u];
+                    uint base = (vbase * nb + bb) * 80u;
+                    Q32.v[base + 64u + blk] =
+                        (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
+                    precise float dt =
+                        max(max(m8[bb * 32u + 4u * blk],
+                                m8[bb * 32u + 4u * blk + 1u]),
+                            max(m8[bb * 32u + 4u * blk + 2u],
+                                m8[bb * 32u + 4u * blk + 3u])) *
+                        0.007874015718698502;
+                    Q32.v[base + 72u + blk] = floatBitsToUint(dt);
+                }
+            }
+        } else {
+            float ss = 0.0;
+            for (uint i = t; i < d; i += 256u) {
+                float v = X.v[o + i];
+                if (add) {
+                    v += O.v[j * d + i] * wadd;
+                    X.v[o + i] = v;
+                }
+                ss += v * v;
+            }
+            ss = wg_sum(ss);
+            precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
+            for (uint i = t; i < d; i += 256u) {
+                precise float v = X.v[o + i] * sc;
+                v = v * Wt.v[c * d + i];
+                W(p.xn).v[o + i] = v;
+                if (hasxb)
+                    W(p.xb).v[o + i] = round_bf16(v);
             }
         }
-        return;
-    }
-    float ss = 0.0;
-    for (uint i = t; i < d; i += 256u) {
-        float v = X.v[o + i];
-        if (add) {
-            v += O.v[j * d + i] * wadd;
-            X.v[o + i] = v;
-        }
-        ss += v * v;
-    }
-    ss = wg_sum(ss);
-    precise float sc = 1.0 / sqrt(ss / float(d) + p.eps);
-    for (uint i = t; i < d; i += 256u) {
-        precise float v = X.v[o + i] * sc;
-        v = v * Wt.v[c * d + i];
-        W(p.xn).v[o + i] = v;
-        if (hasxb)
-            W(p.xb).v[o + i] = round_bf16(v);
+        barrier();
     }
 }

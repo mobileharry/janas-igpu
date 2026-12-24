@@ -1,0 +1,64 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// R43: the row-major eight-bit V cache transposed into inferzero attn_q8's
+// 16-key block layout for the scratch inside o_part: V as [block][dim][key]
+// bytes (four key groups a uint). K is read directly row-major (uvec4 a
+// lane) by attn_q8.comp. One work-group a block a KV head (grid x = 64,
+// y = nkv; blocks start..end from kv_state.comp read from state); a thread
+// a dim, its 16 key bytes packed into its 4 words.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { uint v[]; };
+
+const uint BLK_U = 1024u; /* uints a block (hd 256: dim 256 x 4 key groups) */
+
+layout(push_constant) uniform P {
+    uvec2 vc, ov, state;
+    uint nkv, cap, hd;
+} p;
+
+void main()
+{
+    RP ST = RP(p.state);
+    uint sb = ST.v[2], eb = ST.v[3];
+    if (sb > eb || sb >= p.cap / 16u)
+        return;
+    uint kh = gl_WorkGroupID.y;
+    uint nbc = (p.cap + 15u) / 16u;
+    uint kw = p.hd / 4u;
+    RP VC = RP(p.vc);
+    W OV = W(p.ov);
+    for (uint b = sb + gl_WorkGroupID.x; b <= eb; b += 64u) {
+        if (b >= nbc)
+            break;
+        uint base = kh * p.cap + b * 16u;
+        uint vb = (kh * nbc + b) * BLK_U;
+        for (uint dim = gl_LocalInvocationID.x; dim < p.hd; dim += 256u) {
+            uint sw = dim >> 2u, sh = 8u * (dim & 3u);
+            uint dst = vb + dim * 4u;
+            OV.v[dst] = (VC.v[(base + 0u) * kw + sw] >> sh) & 255u |
+                        (((VC.v[(base + 1u) * kw + sw] >> sh) & 255u) << 8) |
+                        (((VC.v[(base + 2u) * kw + sw] >> sh) & 255u) << 16) |
+                        (((VC.v[(base + 3u) * kw + sw] >> sh) & 255u) << 24);
+            OV.v[dst + 1u] =
+                        (VC.v[(base + 4u) * kw + sw] >> sh) & 255u |
+                        (((VC.v[(base + 5u) * kw + sw] >> sh) & 255u) << 8) |
+                        (((VC.v[(base + 6u) * kw + sw] >> sh) & 255u) << 16) |
+                        (((VC.v[(base + 7u) * kw + sw] >> sh) & 255u) << 24);
+            OV.v[dst + 2u] =
+                        (VC.v[(base + 8u) * kw + sw] >> sh) & 255u |
+                        (((VC.v[(base + 9u) * kw + sw] >> sh) & 255u) << 8) |
+                        (((VC.v[(base + 10u) * kw + sw] >> sh) & 255u) << 16) |
+                        (((VC.v[(base + 11u) * kw + sw] >> sh) & 255u) << 24);
+            OV.v[dst + 3u] =
+                        (VC.v[(base + 12u) * kw + sw] >> sh) & 255u |
+                        (((VC.v[(base + 13u) * kw + sw] >> sh) & 255u) << 8) |
+                        (((VC.v[(base + 14u) * kw + sw] >> sh) & 255u) << 16) |
+                        (((VC.v[(base + 15u) * kw + sw] >> sh) & 255u) << 24);
+        }
+    }
+}

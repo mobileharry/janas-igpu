@@ -70,6 +70,9 @@ uint32_t janas_gt_tok_block(void)
 #include "attn_decode.h" /* janas_spv_attn_decode */
 #include "attn_merge.h"  /* janas_spv_attn_merge */
 #include "attn_tile.h"   /* janas_spv_attn_tile */
+#include "attn_q8.h"     /* janas_spv_attn_q8 */
+#include "kv_state.h"    /* janas_spv_kv_state */
+#include "kv_block.h"    /* janas_spv_kv_block */
 #include "ple_act.h"     /* janas_spv_ple_act */
 #include "gdn_conv.h"    /* janas_spv_gdn_conv */
 #include "gdn_cstate.h"  /* janas_spv_gdn_cstate */
@@ -610,6 +613,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         if (t->ix_runs < t->nch)
             t->nch = t->ix_runs;
         t->ix_nbs = (md->cap + r - 1) / r;
+        t->ix_mw = (t->ix_nbs + 31u) / 32u;
         t->ix_ls = md->ix_top + r;
     }
     size_t full = (size_t)md->n_head * t->nch * (md->hd + 2);
@@ -669,6 +673,12 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->par[(size_t)md->n_layer * PAR_N + PAR_R] =
                 take(&at, (size_t)(md->n_expert + 1) * md->dm * 4);
     }
+    /* R43: attn_q8's transposition range state (JANAS_GPU_ATT_Q8); its
+       big block-layout K/V scratch is host memory imported by the GPU, off
+       the token buffer's stage */
+    if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
+        md->hd == 256 && md->kt == JANAS_KVT_I8 && md->vt == JANAS_KVT_I8)
+        t->o_aqstate = take(&at, 64);
     t->jb = at;
     t->o_x = take(&at, nb * md->dm * 4);
     t->o_x1 = md->hc ? 0 : take(&at, nb * md->dm * 4); /* the other buffer */
@@ -775,6 +785,8 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
                             ? t->o_part
                             : take(&at, nb * t->ix_nbs * 4);
             t->o_ixlist = take(&at, nb * t->ix_ls * 4);
+            if (janas_gt_att_q8_on())
+                t->o_ixmask = take(&at, nb * t->ix_mw * 4);
         }
         if (md->ng_layer < md->n_layer) {
             t->o_ngk = take(&at, nb * hd * 4);
@@ -782,6 +794,22 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->o_ngeb = take(&at, nb * md->dm * 4);
             t->o_nggv = take(&at, nb * hd * 4);
             t->o_ngemb = take(&at, nb * md->dm * 4);
+        }
+    }
+    /* R43: attn_q8's V block scratch and output inside o_part, after the
+       QSA scores it may share; only when all three fit (qwen4exp's 136 MiB
+       inside part's 137 MiB) */
+    if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
+        md->hd == 256 && md->kt == JANAS_KVT_I8 && md->vt == JANAS_KVT_I8) {
+        size_t ixb = (md->ix_heads && t->o_ixsc == t->o_part)
+                         ? (size_t)nb * t->ix_nbs * 4
+                         : 0;
+        size_t vb = (size_t)md->n_kv * ((md->cap + 15u) / 16u) * 16u *
+                    md->hd;
+        size_t ob = (size_t)nb * qd * 4;
+        if (ixb + vb + ob <= t->part_floats * 4) {
+            t->o_aqv = t->o_part + ixb;
+            t->o_aqout = t->o_aqv + vb;
         }
     }
     if (md->gated_q)
@@ -1041,6 +1069,40 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->p_att = VK_NULL_HANDLE;
         }
     }
+    /* R43: prompt attention in 16-key tiles (attn_q8.comp), qwen4exp's
+       shape only (HPG 8, hd 256, eight-bit K/V, 16-lane subgroups) */
+    if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
+        md->hd == 256 && md->kt == JANAS_KVT_I8 && md->vt == JANAS_KVT_I8 &&
+        g->sg_control && 16 >= g->sg_min && 16 <= g->sg_max &&
+        janas_g_make_pipeline_sg(g, janas_spv_attn_q8,
+                                 sizeof(janas_spv_attn_q8), &t->sm_aq,
+                                 &t->p_aq, 0, 16) == 16) {
+    } else if (t->p_aq) {
+        g->vkDestroyPipeline(g->dev, t->p_aq, NULL);
+        if (t->sm_aq)
+            g->vkDestroyShaderModule(g->dev, t->sm_aq, NULL);
+        t->p_aq = VK_NULL_HANDLE;
+        t->sm_aq = VK_NULL_HANDLE;
+    }
+    if (t->p_aq && t->o_aqv && t->o_aqout && t->o_aqstate) {
+        if (janas_g_make_pipeline(g, janas_spv_kv_state,
+                                  sizeof(janas_spv_kv_state), &t->sm_kvs,
+                                  &t->p_kvs, 0) != VK_SUCCESS ||
+            janas_g_make_pipeline(g, janas_spv_kv_block,
+                                  sizeof(janas_spv_kv_block), &t->sm_kvb,
+                                  &t->p_kvb, 0) != VK_SUCCESS) {
+            if (t->p_kvs)
+                g->vkDestroyPipeline(g->dev, t->p_kvs, NULL);
+            if (t->sm_kvs)
+                g->vkDestroyShaderModule(g->dev, t->sm_kvs, NULL);
+            if (t->p_kvb)
+                g->vkDestroyPipeline(g->dev, t->p_kvb, NULL);
+            if (t->sm_kvb)
+                g->vkDestroyShaderModule(g->dev, t->sm_kvb, NULL);
+            t->p_kvs = t->p_kvb = VK_NULL_HANDLE;
+            t->sm_kvs = t->sm_kvb = VK_NULL_HANDLE;
+        }
+    }
     /* the plan on the GPU when the tier holds every expert (optional) */
     if (ne &&
         janas_g_make_pipeline(g, janas_spv_moe_plan, sizeof(janas_spv_moe_plan),
@@ -1237,14 +1299,16 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
         t->cb_stash_n = 0;
     }
     janas_g_free_stage(g, &t->pe_snap);
-    VkPipeline p[20] = {t->p_nq, t->p_qk,  t->p_at, t->p_am, t->p_gc,
+    VkPipeline p[23] = {t->p_nq, t->p_qk,  t->p_at, t->p_am, t->p_gc,
                         t->p_gs, t->p_gl,  t->p_gr, t->p_gg, t->p_tk,
                         t->p_ga, t->p_cb,  t->p_sm, t->p_gb, t->p_gx,
-                        t->p_pl, t->p_at2, t->p_pa, t->p_hd, t->p_att};
-    VkShaderModule s[20] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
+                        t->p_pl, t->p_at2, t->p_pa, t->p_hd, t->p_att,
+                        t->p_aq, t->p_kvs, t->p_kvb};
+    VkShaderModule s[23] = {t->sm_nq, t->sm_qk,  t->sm_at, t->sm_am, t->sm_gc,
                             t->sm_gs, t->sm_gl,  t->sm_gr, t->sm_gg, t->sm_tk,
                             t->sm_ga, t->sm_cb,  t->sm_sm, t->sm_gb, t->sm_gx,
-                            t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att};
+                            t->sm_pl, t->sm_at2, t->sm_pa, t->sm_hd, t->sm_att,
+                            t->sm_aq, t->sm_kvs, t->sm_kvb};
     janas_gt_hc_destroy(g, t);
     janas_gt_qsa_destroy(g, t);
     janas_gt_tier_destroy(g, t);
@@ -1261,7 +1325,7 @@ void janas_gpu_tok_destroy(struct janas_gpu *g, struct janas_gpu_tok *t)
     t->lp_cur = NULL;
     free(t->lp_prev_prompt);
     t->lp_prev_prompt = NULL;
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 23; i++) {
         if (p[i])
             g->vkDestroyPipeline(g->dev, p[i], NULL);
         if (s[i])

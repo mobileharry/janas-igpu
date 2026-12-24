@@ -521,7 +521,7 @@ int janas_gt_rec_attn(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_g_push_addr(paq.pos, POS);
         janas_gt_bind(g, bound, t->p_aq);
         janas_gt_push(g, &paq, sizeof(paq));
-        g->vkCmdDispatch(g->cb, (n + 15u) / 16u, nkv, 1);
+        g->vkCmdDispatch(g->cb, (n + 7u) / 8u, nkv, 1);
     } else {
         struct push_at pa = {.n_head = md->n_head,
                              .n_kv = nkv,

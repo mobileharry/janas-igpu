@@ -2,15 +2,15 @@
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
 // Attention of a prompt block in 16-key tiles, copied from inferzero
-// zero/kernels/ops_attn.cl attn_q8 (Qwen4's GQA 8 = HS 4 x NSP 2, TPW 16
-// tokens a work-group, double-buffered K/V tiles in shared memory, 16-key
-// blocks, online softmax in the log2 domain, P quantized to 8 bits against
-// the tile's bound and dotted with V on DP4a). The KV cache is Janas's
-// row-major 8-bit rows (a key a row of hd bytes, scales per key), so the
-// tile is gathered from those rows into the same shared-memory layouts
-// attn_q8 uses: K as [word][key] uints, V as [dim][key] bytes. QSA masks
-// (a bit a block of qr keys, ix_select.comp) select keys in the tile; with
-// qmw 0 every key up to the query's position is kept.
+// zero/kernels/ops_attn.cl attn_q8 (Qwen4's GQA 8, precise geometry: HS 2 x
+// NSP 4, TPW 8 tokens a work-group, Q8_K4 shared K tile, shared V tile,
+// online softmax in the log2 domain, P quantized to 8 bits against the
+// tile's bound and dotted with V on DP4a). K is gathered from Janas's
+// row-major 8-bit cache into the shared Q8_K4 tile once per 16-key block and
+// shared by all 8 tokens of the work-group; V is copied from kv_block.comp's
+// block-layout scratch into the shared tile. QSA masks (a bit a block of qr
+// keys, ix_select.comp) select keys in the tile; with qmw 0 every key up to
+// the query's position is kept.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -22,15 +22,22 @@
 
 layout(local_size_x = 512) in;
 
-/* inferzero's attn_q8 geometry: 4 q heads a sub-group, 2 sub-groups a
-   token, 16 tokens and 512 threads a work-group */
-const uint HPG = 8u, HS = 4u, NSP = 2u, TPW = 16u;
-const uint HD = 256u, KW = 64u, KC = 4u, DPL = 16u, BLK_U = 1024u;
+/* inferzero's precise attn_q8 geometry: 2 q heads a sub-group, 4 sub-groups
+   a token, 8 tokens and 512 threads a work-group */
+#define HPG 8u
+#define HS 2u
+#define NSP 4u
+#define TPW 8u
+#define HD 256u
+#define KW 64u
+#define KC 4u
+#define DPL 16u
+#define BLK_U 1024u
 const float M_LOG2E_F = 1.44269504088896341;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer B4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WF { float v[]; };
 
 layout(push_constant) uniform P {
@@ -38,6 +45,8 @@ layout(push_constant) uniform P {
     uint n_head, n_kv, hd, cap, qs, qmw, qr, window, n;
     float scale;
 } p;
+
+shared uint tile[2u * BLK_U];
 
 uvec4 tile_pack_p(int q, uint lane)
 {
@@ -70,7 +79,7 @@ void main()
 
     RP QW = RP(p.q);
     R Q = R(p.q);
-    B4 KC4 = B4(p.kc), VC4 = B4(p.vc);
+    U1 KCB = U1(p.kc), VCB = U1(p.vc);
     R KS = R(p.ks), VS = R(p.vs);
     RP MK = RP(p.mask);
     WF O = WF(p.out_);
@@ -100,11 +109,24 @@ void main()
     }
     uint b_last = last / 16u;
 
-    /* R43: K read directly from the row-major cache, four words a lane
-       (uvec4); V from kv_block.comp's block-layout scratch, a dim's 16 key
-       bytes as one uvec4. No shared tile and no barriers. */
     for (uint b = b_first; b <= b_last; b++) {
+        if (b > b_first)
+            barrier();
         uint t0 = b * 16u;
+        /* one 16-key block into the shared tiles: K as Q8_K4 [word / 4]
+           [key][word % 4], V as [dim][4 key groups]; 512 threads each
+           fetch 2 K words and 2 V words */
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            uint ix = lid + j * 512u;
+            uint word = ix >> 4u, key = ix & 15u;
+            uint kkey = t0 + key;
+            uint kval = 0u;
+            if (kkey < cap)
+                kval = KCB.v[(g * cap + kkey) * KW + word];
+            tile[(((word >> 2u) * 16u + key) * 4u) + (word & 3u)] = kval;
+            tile[BLK_U + ix] = VCB.v[(g * nbc + b) * BLK_U + ix];
+        }
+        barrier();
         if (!act_ok || t0 > hi || t0 + 15u < lo)
             continue;
         uint kkey = t0 + lane;
@@ -124,17 +146,20 @@ void main()
         int acc[HS];
         [[unroll]] for (uint r = 0u; r < HS; r++)
             acc[r] = 0;
-        uint krow4 = (g * cap + t0 + lane) * 16u;
         [[unroll]] for (uint c = 0u; c < KC; c++)
             [[unroll]] for (uint wq = 0u; wq < 4u; wq++) {
-                const uvec4 k4 = KC4.v[krow4 + c * 4u + wq];
-                [[unroll]] for (uint e = 0u; e < 4u; e++) {
-                    const uint w = wq * 4u + e;
-                    const uint kw = e == 0u ? k4.x : e == 1u ? k4.y
-                                   : e == 2u ? k4.z : k4.w;
-                    [[unroll]] for (uint r = 0u; r < HS; r++)
-                        acc[r] += dotPacked4x8EXT(
-                            int(subgroupShuffle(qw[r][c], w)), int(kw));
+                uint kb = (((c * 4u + wq) * 16u + lane) * 4u);
+                uint k0 = tile[kb], k1 = tile[kb + 1u],
+                     k2 = tile[kb + 2u], k3 = tile[kb + 3u];
+                [[unroll]] for (uint r = 0u; r < HS; r++) {
+                    uint q0 = subgroupShuffle(qw[r][c], wq * 4u + 0u);
+                    uint q1 = subgroupShuffle(qw[r][c], wq * 4u + 1u);
+                    uint q2 = subgroupShuffle(qw[r][c], wq * 4u + 2u);
+                    uint q3 = subgroupShuffle(qw[r][c], wq * 4u + 3u);
+                    acc[r] += dotPacked4x8EXT(int(q0), int(k0));
+                    acc[r] += dotPacked4x8EXT(int(q1), int(k1));
+                    acc[r] += dotPacked4x8EXT(int(q2), int(k2));
+                    acc[r] += dotPacked4x8EXT(int(q3), int(k3));
                 }
             }
         float ksf = 0.0;
@@ -172,19 +197,20 @@ void main()
             pw[r] = tile_pack_p(int(clamp(qf, 0.0, 127.0)), lane);
             ps[r] = pmv * (1.0 / 127.0);
         }
-        uint vblk4 = (g * nbc + b) * 256u;
         [[unroll]] for (uint i = 0u; i < DPL; i++) {
             uint dim = 16u * i + lane;
-            uvec4 v = VC4.v[vblk4 + dim];
+            uint vb = BLK_U + dim * 4u;
+            uint vx = tile[vb], vy = tile[vb + 1u],
+                 vz = tile[vb + 2u], vw = tile[vb + 3u];
             int a[HS];
             [[unroll]] for (uint r = 0u; r < HS; r++)
-                a[r] = dotPacked4x8EXT(int(pw[r].x), int(v.x));
+                a[r] = dotPacked4x8EXT(int(pw[r].x), int(vx));
             [[unroll]] for (uint r = 0u; r < HS; r++)
-                a[r] += dotPacked4x8EXT(int(pw[r].y), int(v.y));
+                a[r] += dotPacked4x8EXT(int(pw[r].y), int(vy));
             [[unroll]] for (uint r = 0u; r < HS; r++)
-                a[r] += dotPacked4x8EXT(int(pw[r].z), int(v.z));
+                a[r] += dotPacked4x8EXT(int(pw[r].z), int(vz));
             [[unroll]] for (uint r = 0u; r < HS; r++)
-                a[r] += dotPacked4x8EXT(int(pw[r].w), int(v.w));
+                a[r] += dotPacked4x8EXT(int(pw[r].w), int(vw));
             [[unroll]] for (uint r = 0u; r < HS; r++)
                 o[r][i] = fma(float(a[r]), ps[r], o[r][i]);
         }

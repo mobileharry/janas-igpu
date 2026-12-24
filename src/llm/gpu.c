@@ -52,6 +52,8 @@
 #include "q80_mmq.h"       /* janas_spv_q80_mmq */
 #include "w8q8_decode.h"   /* janas_spv_w8q8_decode */
 #include "w8q8_gemm.h"     /* janas_spv_w8q8_gemm */
+#include "w5k_w8_decode.h" /* janas_spv_w5k_w8_decode */
+#include "w5k_w8_gemm.h"   /* janas_spv_w5k_w8_gemm */
 #include "q5k_mmq.h"       /* janas_spv_q5k_mmq */
 #include "dense_mm.h"      /* janas_spv_dense_mm */
 #include "dense_mv.h"      /* janas_spv_dense_mv */
@@ -1045,12 +1047,23 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                                  sizeof(janas_spv_w8q8_gemm), &g->sm_w8qg,
                                  &g->pipe_w8qg, 0, 16) != 16)
         g->pipe_w8qg = VK_NULL_HANDLE;
+    /* R43: Q5_K dense W8 (layout 103: per-32 scales and mins) */
+    if (make_pipeline(g, janas_spv_w5k_w8_decode,
+                      sizeof(janas_spv_w5k_w8_decode), &g->sm_w5kd,
+                      &g->pipe_w5kd, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
+        g->pipe_w5kd = VK_NULL_HANDLE;
+    if (janas_g_make_pipeline_sg(g, janas_spv_w5k_w8_gemm,
+                                 sizeof(janas_spv_w5k_w8_gemm), &g->sm_w5kg,
+                                 &g->pipe_w5kg, 0, 16) != 16)
+        g->pipe_w5kg = VK_NULL_HANDLE;
     if (getenv("JANAS_GPU_VERBOSE"))
         fprintf(stderr,
-                "gpu: w8 dense pipelines decode=%d gemm=%d sg=%u control=%d "
-                "range=%u-%u\n",
+                "gpu: w8 dense pipelines decode=%d gemm=%d q5k=%d/%d sg=%u "
+                "control=%d range=%u-%u\n",
                 g->pipe_w8qd != VK_NULL_HANDLE,
-                g->pipe_w8qg != VK_NULL_HANDLE, g->sg, g->sg_control,
+                g->pipe_w8qg != VK_NULL_HANDLE,
+                g->pipe_w5kd != VK_NULL_HANDLE,
+                g->pipe_w5kg != VK_NULL_HANDLE, g->sg, g->sg_control,
                 g->sg_min, g->sg_max);
     /* R40: IQ4_XS experts in wide tiles (64 rows by 128 vectors) */
     if (make_pipeline(g, janas_spv_iq4xs_wmid, sizeof(janas_spv_iq4xs_wmid),
@@ -1516,6 +1529,14 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_w8qg, NULL);
         if (g->sm_w8qg)
             g->vkDestroyShaderModule(g->dev, g->sm_w8qg, NULL);
+        if (g->pipe_w5kd)
+            g->vkDestroyPipeline(g->dev, g->pipe_w5kd, NULL);
+        if (g->sm_w5kd)
+            g->vkDestroyShaderModule(g->dev, g->sm_w5kd, NULL);
+        if (g->pipe_w5kg)
+            g->vkDestroyPipeline(g->dev, g->pipe_w5kg, NULL);
+        if (g->sm_w5kg)
+            g->vkDestroyShaderModule(g->dev, g->sm_w5kg, NULL);
         janas_g_free_stage(g, &g->w8s);
         if (g->pipe_mm50)
             g->vkDestroyPipeline(g->dev, g->pipe_mm50, NULL);
@@ -2881,19 +2902,28 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
         const char *e = getenv("JANAS_W8_DENSE");
         w8_dense = e ? atoi(e) != 0 : 1;
     }
-    if (w8_dense && t->type == JANAS_Q8_0 && nv >= JANAS_GPU_FAST_N &&
-        mm_on() && g->pipe_w8qd && g->pipe_w8qg &&
-        t->cols % JANAS_QK == 0 && !tail && rows) {
+    int w8q8 = t->type == JANAS_Q8_0 && g->pipe_w8qd && g->pipe_w8qg;
+    int w8q5 = t->type == JANAS_Q5_K && t->x_in_32 && g->pipe_w5kd &&
+               g->pipe_w5kg;
+    static int w8_q5_on = -1;
+    if (w8_q5_on < 0) {
+        const char *e = getenv("JANAS_W8_Q5K");
+        w8_q5_on = e ? atoi(e) != 0 : 1;
+    }
+    if (w8_dense && (w8q8 || (w8q5 && w8_q5_on)) &&
+        nv >= JANAS_GPU_FAST_N && mm_on() && t->cols % JANAS_QK == 0 &&
+        !tail && rows) {
         size_t groups = (rows + 15) / 16, nsb = t->cols / JANAS_QK;
+        uint32_t hdr_words = w8q5 ? 96u : 128u;
         size_t wq_bytes = groups * nsb * 1024u * 4u,
-               wh_bytes = groups * nsb * 128u * 4u,
+               wh_bytes = groups * nsb * hdr_words * 4u,
                wh_off = (wq_bytes + 255) / 256 * 256;
         size_t need = wh_off + wh_bytes;
         if (!g->w8s.bytes) {
             /* one staging buffer for the whole run: it is overwritten by
                each matrix's decode, in command order, and never freed while
                a recorded command buffer may still read it */
-            if (janas_g_make_stage(g, &g->w8s, 48u << 20, 0) != 0)
+            if (janas_g_make_stage(g, &g->w8s, 64u << 20, 0) != 0)
                 g->w8s.bytes = 0;
         }
         if (g->w8s.bytes >= need) {
@@ -2950,8 +2980,9 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb0, 0,
                         NULL, 0, NULL);
                 }
+                VkPipeline dp_pipe = w8q5 ? g->pipe_w5kd : g->pipe_w8qd;
                 g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                     g->pipe_w8qd);
+                                     dp_pipe);
                 g->vkCmdPushConstants(g->cb, g->pl,
                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                       sizeof(dp), &dp);
@@ -2980,14 +3011,15 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
             gp.xs = (uint32_t)xnb;
             gp.ys = (uint32_t)ys;
             gp.q2off = q2off;
+            VkPipeline gm_pipe = w8q5 ? g->pipe_w5kg : g->pipe_w8qg;
             g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                 g->pipe_w8qg);
+                                 gm_pipe);
             g->vkCmdPushConstants(g->cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT,
                                   0, sizeof(gp), &gp);
             g->vkCmdDispatch(g->cb, (uint32_t)groups,
                              (uint32_t)((nv + 15) / 16), 1);
-            *bound = g->pipe_w8qg;
-            g->last_pipe = g->pipe_w8qg;
+            *bound = gm_pipe;
+            g->last_pipe = gm_pipe;
             return 0;
         }
     }

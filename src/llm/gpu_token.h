@@ -122,6 +122,9 @@ struct janas_gpu_tok_layer {
        (cap / ix_ratio x ix_dim), the model's: the CPU reads and writes
        them too */
     const uint16_t *ix_q, *ix_k;
+    /* R43: the indexer's q and k projections converted at load to Q8_0 and
+       concatenated by rows ((ix_heads + 1) * ix_dim x dm), one W8 GEMM */
+    const uint8_t *ix_qk8;
     const float *ix_qn, *ix_kn;
     uint16_t *ix_raw;
     float *ix_pool;

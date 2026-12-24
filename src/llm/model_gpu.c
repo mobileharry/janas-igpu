@@ -1754,7 +1754,10 @@ int janas_m_gpu_group(struct janas_llm_model *m, uint32_t n, uint32_t pos0,
        leaves 1..511 tokens). Short prompts whose earlier blocks ran on the
        CPU keep that path so their outputs stay as they were. The group
        pass handles nbk == 1; any refusal falls back. */
-    if (nbk < 1 || (nbk == 1 && pos0 < janas_llm_model_group_max(m)))
+    if (nbk < 1 ||
+        (nbk == 1 && pos0 == 0) ||
+        (nbk == 1 && pos0 < m->blk &&
+         pos0 < janas_llm_model_group_max(m)))
         return 2;
     /* the state the CPU changed last: to the GPU's copy first */
     if (m->gtok_dev && m->gtok_where == JANAS_GT_HOST) {

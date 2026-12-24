@@ -2301,7 +2301,7 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
        as its mixer, so the block needs one fence wait and no host gap
        between the mixer and the copy */
     int merge_stash = joined && join_batch_prepare(g, t, md, nbk);
-    int ovl_fill = merge_stash && t->grp_persist && t->grp_tokens >= 3500 &&
+    int ovl_fill = merge_stash && t->grp_persist && t->grp_tokens >= 1024 &&
                    md->pin && md->fetch && md->n_layer > 1;
     if (joined) {
         t->join_rec = 1;

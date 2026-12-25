@@ -54,7 +54,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F 
 
 // w: the first row; x: vector v, block b at uvec4 (v * xs + b) * 20;
 // y: row r of vector v at y[v * ys + r]
-layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys; } p;
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys, level; uvec2 p1, p0; uint tail, q2off; } p;
+
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 /* a group: nibbles 2 by 2 and its scale (an integer, exact in float) */
 struct ACache { uint qs[4]; float fsc; };
@@ -74,7 +76,7 @@ shared float sd8[BN];
 
 void main()
 {
-    U4 W4 = U4(p.w), X = U4(p.x);
+    U4 W4 = U4(p.w);
     U1 W1 = U1(p.w);
     F Y = F(p.y);
     uint id = gl_LocalInvocationID.x;
@@ -93,6 +95,9 @@ void main()
        CPU's integer, without the GPU's 32-bit integer products */
     precise float fh[WNITER * TN * TM];
     uint ngroups = p.nb * 8u;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? p.x : addv(p.x, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         bool first = g0 % 8u == 0u; /* the block's first half */
         // weights: 4 invocations a row, each one word of the row's group
@@ -212,6 +217,7 @@ void main()
                 }
         }
         barrier();
+    }
     }
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
         [[unroll]] for (uint cc = 0; cc < TN; cc++)

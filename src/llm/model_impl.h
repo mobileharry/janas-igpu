@@ -12,6 +12,7 @@
 #include "observe.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -676,6 +677,10 @@ struct janas_llm_model {
     const struct janas_jns_tensor *ng_tab;
     float *ng_emb, *ng_kq, *ng_val, *ng_gv;
     uint8_t *ng_raw;
+    /* R43 PLE read_ahead: the next block's table rows read in the page
+       cache on a thread while the GPU runs the current one */
+    pthread_t ple_ahead_thr;
+    int ple_ahead_busy;
     struct janas_block_q8k *ng_q;
     /* its sparse attention (model_qsa.c; ix_heads 0: none): the indexer's
        heads and their size, the positions a query keeps in whole blocks
@@ -1158,6 +1163,9 @@ int janas_m_mtp_gpu_layer(struct janas_llm_model *m, uint32_t n,
    is done. 0, or -1 (the history is not there). */
 int janas_m_hc_ng_begin(struct janas_llm_model *m, const int32_t *tokens,
                         uint32_t n, uint32_t pos0);
+void janas_m_hc_ple_ahead(struct janas_llm_model *m, const int32_t *tokens,
+                          uint32_t n, uint32_t pos0, uint32_t t0,
+                          uint32_t count);
 /* The cos and sin (n_rot floats a row: the cos, then the sin) of
    positions pos0 .. pos0 + n - 1, then of the first position of each block
    from pos0 / ix_ratio on (n / ix_ratio + 2 rows), as the indexer turns its

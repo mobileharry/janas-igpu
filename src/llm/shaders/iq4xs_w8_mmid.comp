@@ -26,12 +26,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F 
 
 layout(push_constant) uniform P { uvec2 t; uint rows, nb, tiles, ngroups, q2off; } p;
 
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
+
 shared uint saq[BM * KS * SA];
 shared float sad[BM * KS];
 shared int sbq[BN * KS * 8];
 shared float sbd[BN * KS];
-
-uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 void main()
 {
@@ -43,13 +43,15 @@ void main()
     uint r0 = gl_WorkGroupID.x * BM, v0 = tl.y;
     U1 W = U1(t0.xy);
     U1 HW = U1(addv(t0.xy, p.rows * p.nb * 256u));
-    U4 X = U4(t0.zw);
     F Y = F(t1.xy);
     uint id = gl_LocalInvocationID.x;
     uint rl = id % 32u, vq = (id / 32u) * 16u;
     float sums[32];
     [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         [[unroll]] for (uint it = 0; it < 8u; it++) {
             uint t = id + it * 256u;
@@ -110,6 +112,7 @@ void main()
             }
         }
         barrier();
+    }
     }
     [[unroll]] for (uint c = 0; c < 16u; c++)
         [[unroll]] for (uint r = 0; r < 2u; r++) {

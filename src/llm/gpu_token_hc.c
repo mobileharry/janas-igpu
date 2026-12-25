@@ -106,17 +106,23 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     int q8 = f32mix && dm == 2048 && dk == 2 && uk == 2 &&
              (!inject || ik == 2) && n >= JANAS_GPU_FAST_N &&
              hd % JANAS_QK == 0 && r % JANAS_QK == 0 && g->pipe_mm80;
+    static int w8two_env = -1;
+    if (w8two_env < 0) {
+        const char *e = getenv("JANAS_HC_W8");
+        w8two_env = e ? atoi(e) != 0 : 1;
+    }
+    int w8two = q8 && t->two_pass && t->o_hcq32b && w8two_env;
     static int shownq8;
     if (!shownq8 && getenv("JANAS_GPU_VERBOSE")) {
         shownq8 = 1;
-        fprintf(stderr, "hc mix q8 %d\n", q8);
+        fprintf(stderr, "hc mix q8 %d w8two %d\n", q8, w8two);
     }
     VkDeviceAddress nw_addr =
         janas_gt_addr_of(g, norm, (size_t)hd * 4);
     VkDeviceAddress up_addr = janas_gt_addr_of(
         g, up, janas_gt_hc_bytes(uk, hd, r));
-    int use_upmix = q8 && dm == 2048 && hc == 4 && r == 256 && uk == 2 &&
-                    nw_addr && up_addr &&
+    int use_upmix = q8 && !w8two && dm == 2048 && hc == 4 && r == 256 &&
+                    uk == 2 && nw_addr && up_addr &&
                     !getenv("JANAS_HC_UPMIX_OFF");
     struct push_hn pn = {.d = dm, .hc = hc, .eps = md->eps};
     janas_g_push_addr(pn.res, B + t->o_res);
@@ -125,6 +131,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_push_addr(pn.rinv, use_upmix ? B + t->o_hrinv : 0);
     janas_g_push_addr(pn.xb, f32mix ? 0 : B + t->o_hxb);
     janas_g_push_addr(pn.q32, q8 ? B + t->o_hcq32 : 0);
+    janas_g_push_addr(pn.q32b, w8two ? B + t->o_hcq32b : 0);
     janas_g_push_addr(pn.out, add_out);
     janas_g_push_addr(pn.inj, add_out ? B + t->o_inj : 0);
     pn.add = add_out ? 1u : 0u;
@@ -144,9 +151,12 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
                                        .rows = r,
                                        .cols = hd,
                                        .n_vec = n};
-        if (janas_g_record_task(g, bound, &td, r,
-                                B + t->o_hcq32, B + t->o_lo, r) != 0)
+        uint32_t q2 = w8two ? (uint32_t)(t->o_hcq32b - t->o_hcq32) : 0;
+        if (janas_g_record_task_q2(g, bound, &td, r, B + t->o_hcq32,
+                                   B + t->o_lo, r, q2) != 0) {
             q8 = 0;
+            w8two = 0;
+        }
     }
     if (!q8)
         janas_gt_rec_dense(g, bound, dk,
@@ -184,7 +194,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
             q8 ? 1.0f / (float)hc : 0.0f);
     janas_g_compute_barrier(g);
     if (use_upmix) {
-        janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
+        janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, 0, r,
                              n, 0.0f);
         struct push_hup pu = {.n = n, .dm = dm, .hc = hc, .mode = 1u};
         janas_g_push_addr(pu.w, up_addr);
@@ -205,15 +215,16 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_gt_stamp(g, t, PH_HCD);
     } else {
         if (q8) {
-            janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, r,
-                                 n, 0.0f);
+            janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32,
+                                 w8two ? B + t->o_hcq32b : 0, r, n, 0.0f);
             struct janas_matvec_task tu = {.type = JANAS_Q8_0,
                                            .w = up,
                                            .rows = hd,
                                            .cols = r,
                                            .n_vec = n};
-            if (janas_g_record_task(g, bound, &tu, hd,
-                                    B + t->o_hcq32, B + t->o_hg, hd) != 0) {
+            uint32_t q2 = w8two ? (uint32_t)(t->o_hcq32b - t->o_hcq32) : 0;
+            if (janas_g_record_task_q2(g, bound, &tu, hd, B + t->o_hcq32,
+                                       B + t->o_hg, hd, q2) != 0) {
                 janas_gt_rec_dense(g, bound, uk,
                                    janas_gt_addr_of(g, up,
                                                     janas_gt_hc_bytes(uk, hd, r)),

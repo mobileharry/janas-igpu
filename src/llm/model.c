@@ -1097,7 +1097,7 @@ struct gpu_rows {
     struct janas_llm_model *m;
     const int32_t *tokens;
     const float *X;
-    uint32_t pos0;
+    uint32_t pos0, n;
 };
 
 static int gpu_rows(void *ctx, uint32_t r0, uint32_t c, const float **x)
@@ -1109,6 +1109,9 @@ static int gpu_rows(void *ctx, uint32_t r0, uint32_t c, const float **x)
         if (janas_m_hc_ng_begin(m, q->tokens + r0, c, q->pos0 + r0) != 0)
             return -1;
         m->cur->ng_hi = q->pos0 + r0 + c;
+        if (r0 + c < q->n)
+            janas_m_hc_ple_ahead(m, q->tokens, q->n, q->pos0, r0 + c,
+                                 c < q->n - r0 - c ? c : q->n - r0 - c);
     }
     if (m->gtok_md.ix_heads)
         janas_m_qsa_rope(m, m->gtok_ix_rope, q->pos0 + r0, c);
@@ -1135,7 +1138,7 @@ static int gpu_group(struct janas_llm_model *m, const int32_t *tokens,
             return 1;
     }
     struct gpu_rows q = {
-        .m = m, .tokens = tokens, .X = X, .pos0 = pos0};
+        .m = m, .tokens = tokens, .X = X, .pos0 = pos0, .n = n};
     int rc = janas_m_gpu_group(m, n, pos0, gpu_rows, &q, logits, H);
     if (rc != 0) {
         free(H);

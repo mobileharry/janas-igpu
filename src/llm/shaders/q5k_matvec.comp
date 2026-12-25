@@ -29,7 +29,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F 
 // table of *_mmid.comp (gpu_token_moe.c) in w, 3 uvec4 an expert, (w, x),
 // (y, nv, ys), (p1, p0), then from uvec4 nv on one a workgroup's z,
 // (expert, first vector); x's vectors nb blocks apart.
-layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys; } p;
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys, level; uvec2 p1, p0; uint tail, q2off; } p;
+
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 int dp(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
 int dp4(uvec4 a, uvec4 b) { return dp(a.x, b.x) + dp(a.y, b.y) + dp(a.z, b.z) + dp(a.w, b.w); }
@@ -46,7 +48,7 @@ void main()
         pw = t0.xy, px = t0.zw, py = t1.xy;
         nv = t1.z, xs = p.nb, ys = t1.w, v0 = tl.y;
     }
-    U4 W = U4(pw), X = U4(px);
+    U4 W = U4(pw);
     F Y = F(py);
     uint lane = gl_SubgroupInvocationID;
     /* workgroup y: 64 rows; x: a group of NV vectors, so that the groups
@@ -54,11 +56,14 @@ void main()
        from memory the others find in the L3 */
     uint grow = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
     uint row = min(grow, p.rows - 1u);
+    float acc[NV], accm[NV];
+    for (uint v = 0; v < NV; v++) { acc[v] = 0.0; accm[v] = 0.0; }
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? px : addv(px, p.q2off));
     uint xo[NV];
     for (uint v = 0; v < NV; v++)
         xo[v] = min(v0 + v, nv - 1u) * xs * 20u;
-    float acc[NV], accm[NV];
-    for (uint v = 0; v < NV; v++) { acc[v] = 0.0; accm[v] = 0.0; }
     uint wo = row * p.nb * 11u;
     for (uint b = 0; b < p.nb; b++, wo += 11u) {
         uvec4 hd = W.v[wo];
@@ -103,6 +108,7 @@ void main()
             accm[v] = fma(dd.y * d8, float(imin), accm[v]);
             xo[v] += 20u;
         }
+    }
     }
     if (grow < p.rows)
         for (uint v = 0; v < NV; v++)

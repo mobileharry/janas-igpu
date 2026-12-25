@@ -60,12 +60,14 @@ void main()
     uint nv = t1.z, ys = t1.w;
     uint r0 = gl_WorkGroupID.x * BM, v0 = tl.y;
     U1 W = U1(t0.xy);
-    U4 X = U4(t0.zw);
     F Y = F(t1.xy);
     uint rl = id % 32u, vq = (id / 32u) * 16u;
     float sums[32];
     [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         /* weights: one (row, group, word) a thread and pass */
         [[unroll]] for (uint it = 0; it < 8u; it++) {
@@ -133,6 +135,7 @@ void main()
             }
         }
         barrier();
+    }
     }
     [[unroll]] for (uint c = 0; c < 16u; c++)
         [[unroll]] for (uint r = 0; r < 2u; r++) {

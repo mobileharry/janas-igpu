@@ -148,7 +148,8 @@ struct push_sm {
 };
 /* qwen4exp's mixes and n-gram embeddings (hc_*.comp, ng_*.comp) */
 struct push_hn {
-    uint32_t res[2], w[2], xn[2], xb[2], q32[2], out[2], inj[2], rinv[2];
+    uint32_t res[2], w[2], xn[2], xb[2], q32[2], q32b[2], out[2], inj[2],
+        rinv[2];
     uint32_t d, hc;
     float eps;
     uint32_t add, noxn;
@@ -359,9 +360,11 @@ struct janas_gpu_tok {
        so join_layer reads them in place and stash never copies them */
     int grp_persist;
     uint32_t grp_tokens;   /* R42: current group's total tokens */
-    size_t o_grp_q256, o_grp_q32, o_grp_pe, o_grp_pw, o_grp_shw, o_grp_yd;
+    size_t o_grp_q256, o_grp_q32, o_grp_q256b, o_grp_q32b, o_grp_pe, o_grp_pw,
+        o_grp_shw, o_grp_yd;
     size_t o_grp_res, o_grp_ngemb, o_grp_rope;
     size_t o_tok_q256, o_tok_q32; /* single-block q scratch for d_inner */
+    size_t o_tok_q256b, o_tok_q32b; /* two-pass residual scratch */
     size_t grp_qstride, grp_pstride, grp_ystride, grp_rstride, grp_ngstride,
         grp_ropestride;
     uint64_t w8_base, w8_at;
@@ -408,6 +411,7 @@ struct janas_gpu_tok {
     /* R43: attn_q8's V block-layout scratch and float output, carved from
        o_part after the QSA scores it may share; and the range state */
     size_t o_aqv, o_aqout, o_aqstate;
+    size_t o_hcq32b; /* R43 hc_w8: residual of the mixers' activations */
     uint32_t at_g[2];
     uint32_t at_hd[2]; /* and the head's numbers of each kind */
     int gelu;          /* the feed-forward's activation: md's */
@@ -630,13 +634,14 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
 void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
                      VkPipeline *bound, VkDeviceAddress x, uint32_t d,
                      uint32_t n, int perm, VkDeviceAddress q256,
-                     VkDeviceAddress q32, int det);
+                     VkDeviceAddress q32, VkDeviceAddress q256b,
+                     VkDeviceAddress q32b, int det);
 /* x (n vectors of d floats) quantized into q32 layout (blocks of 32),
    scale applied to x first (0: as it is) */
 void janas_gt_rec_quant32(struct janas_gpu *g, struct janas_gpu_tok *t,
                           VkPipeline *bound, VkDeviceAddress x,
-                          VkDeviceAddress q32, uint32_t d, uint32_t n,
-                          float scale);
+                          VkDeviceAddress q32, VkDeviceAddress q32b, uint32_t d,
+                          uint32_t n, float scale);
 int janas_gt_rec_gemma_moe(struct janas_gpu *g, struct janas_gpu_tok *t,
                            const struct janas_gpu_tok_model *md,
                            const struct janas_gpu_tok_layer *ly,

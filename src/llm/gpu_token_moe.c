@@ -1403,7 +1403,7 @@ int janas_gt_run_segments(struct janas_gpu *g, struct janas_gpu_tok *t,
  * buffer is made and used within a segment. The ranges of a block of n
  * tokens, at most GT_CARRY; their bytes in the stash, 256-aligned.
  */
-#define GT_CARRY 14
+#define GT_CARRY 16
 static int join_need32(const struct janas_gpu_tok_model *md);
 static uint32_t carry(const struct janas_gpu_tok *t,
                       const struct janas_gpu_tok_model *md, uint32_t n,
@@ -1441,6 +1441,11 @@ static uint32_t carry(const struct janas_gpu_tok *t,
                q32 and the shared output only from its own workspace */
             if (need32 || (slim && join_need32(md)) || t->n_slot)
                 o[m] = t->o_q32, l[m++] = qc;
+            if (t->two_pass) {
+                o[m] = t->o_q256b, l[m++] = qc;
+                if (need32 || (slim && join_need32(md)) || t->n_slot)
+                    o[m] = t->o_q32b, l[m++] = qc;
+            }
             if (!slim)
                 o[m] = t->o_sh, l[m++] = f;
             o[m] = t->o_pe, l[m++] = p;
@@ -2241,6 +2246,10 @@ static void grp_set_off(struct janas_gpu_tok *t, size_t pref)
         return;
     t->o_q256 = t->o_grp_q256 + pref * t->grp_qstride;
     t->o_q32 = t->o_grp_q32 + pref * t->grp_qstride;
+    if (t->two_pass && t->o_grp_q256b) {
+        t->o_q256b = t->o_grp_q256b + pref * t->grp_qstride;
+        t->o_q32b = t->o_grp_q32b + pref * t->grp_qstride;
+    }
     t->o_pe = t->o_grp_pe + pref * t->grp_pstride;
     t->o_pw = t->o_grp_pw + pref * t->grp_pstride;
     t->o_shw = t->o_grp_shw + pref * 4;
@@ -2260,7 +2269,8 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* R42: group recording moves these token-buffer fields per block;
        restore the single-block offsets before returning to decode/callers */
     size_t sv_o_res = t->o_res, sv_o_yd = t->o_yd, sv_o_q256 = t->o_q256,
-           sv_o_q32 = t->o_q32, sv_o_pe = t->o_pe, sv_o_pw = t->o_pw,
+           sv_o_q32 = t->o_q32, sv_o_q256b = t->o_q256b,
+           sv_o_q32b = t->o_q32b, sv_o_pe = t->o_pe, sv_o_pw = t->o_pw,
            sv_o_shw = t->o_shw, sv_o_ngemb = t->o_ngemb,
            sv_o_rope = t->o_rope;
     int gp = getenv("JANAS_GPU_GROUP_PROFILE") != NULL && t->qp;
@@ -2323,7 +2333,7 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
     const char *we = getenv("JANAS_MOE_W8");
     int use_w8 = g->pipe_idxd && g->pipe_idxw && we && atoi(we) > 0;
     int joined = je && atoi(je) != 0 && md->hc && md->n_expert &&
-                 t->layer_plan && t->p_pl && md->n_layer >= 2;
+                 t->layer_plan && t->p_pl && md->n_layer >= 2 && !t->two_pass;
     struct join_ws ws;
     uint32_t total = 0;
     for (uint32_t b = 0; b < nbk && joined; b++)
@@ -2648,6 +2658,7 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
         group_profile_print(g, t, w1 - w0);
     t->o_res = sv_o_res, t->o_yd = sv_o_yd;
     t->o_q256 = sv_o_q256, t->o_q32 = sv_o_q32;
+    t->o_q256b = sv_o_q256b, t->o_q32b = sv_o_q32b;
     t->o_pe = sv_o_pe, t->o_pw = sv_o_pw, t->o_shw = sv_o_shw;
     t->o_ngemb = sv_o_ngemb, t->o_rope = sv_o_rope;
     return 0;

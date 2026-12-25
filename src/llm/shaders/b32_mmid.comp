@@ -35,7 +35,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F 
 
 // t: the table, 3 uvec4 an expert: (w, x), (y, nv, ys), (unused); then
 // from uvec4 tiles on, one a workgroup's z: (expert, first vector)
-layout(push_constant) uniform P { uvec2 t; uint rows, nb, tiles, ngroups; } p;
+layout(push_constant) uniform P { uvec2 t; uint rows, nb, tiles, ngroups, q2off; } p;
+
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 struct ACache { int qs[8]; float d, d2; }; // a group: its 32 levels, its scale (NVFP4: d2 the second sub-block's)
 struct BCache { int qs[8]; float d; }; // a group: quants, its d32
@@ -115,7 +117,6 @@ void main()
     uvec4 t0 = TB.v[3u * e], t1 = TB.v[3u * e + 1u];
     uint nv = t1.z, ys = t1.w;
     uint r0 = gl_WorkGroupID.x * BM, v0 = tl.y;
-    U4 X = U4(t0.zw);
     U1 W1 = U1(t0.xy);
     F Y = F(t1.xy);
     uint id = gl_LocalInvocationID.x;
@@ -123,6 +124,9 @@ void main()
     float sums[8];
     [[unroll]] for (uint i = 0; i < 8u; i++) sums[i] = 0.0;
     uint ngroups = p.ngroups;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         // weights: 4 invocations a row, 2 words each of the group's 8
         {
@@ -228,6 +232,7 @@ void main()
             }
         }
         barrier();
+    }
     }
     [[unroll]] for (uint c = 0; c < 4u; c++)
         [[unroll]] for (uint r = 0; r < 2u; r++) {

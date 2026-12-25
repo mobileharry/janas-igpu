@@ -41,7 +41,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
 
-layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys; } p;
+layout(push_constant) uniform P { uvec2 w, x, y; uint rows, nb, nv, xs, ys, level; uvec2 p1, p0; uint tail, q2off; } p;
+
+uvec2 addv(uvec2 a, uint o) { uint c, lo = uaddCarry(a.x, o, c); return uvec2(lo, a.y + c); }
 
 /* a group: six-bit values, d * scale of each 16 (EXACT: d, the scales) */
 struct ACache { uint qs[8]; vec2 dsc; int s0, s1; };
@@ -60,7 +62,6 @@ shared BCache sb[BN * KS];
 
 void main()
 {
-    U4 X = U4(p.x);
     U1 W = U1(p.w);
     F Y = F(p.y);
     uint id = gl_LocalInvocationID.x;
@@ -75,6 +76,9 @@ void main()
     int isum[EXACT != 0u ? WNITER * TN * TM : 1u];
     [[unroll]] for (uint i = 0; i < isum.length(); i++) isum[i] = 0;
     uint ngroups = p.nb * 8u;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+    U4 X = U4(pass == 0u ? p.x : addv(p.x, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
         // weights: 4 invocations a row, 2 words each of the group's 8
         {
@@ -196,6 +200,7 @@ void main()
                 }
         }
         barrier();
+    }
     }
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
         [[unroll]] for (uint cc = 0; cc < TN; cc++)

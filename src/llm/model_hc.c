@@ -371,6 +371,10 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
 
 void janas_m_hc_free(struct janas_llm_model *m)
 {
+    if (m->ple_ahead_busy) {
+        pthread_join(m->ple_ahead_thr, NULL);
+        m->ple_ahead_busy = 0;
+    }
     janas_aligned_free(m->hc_res);
     free(m->hc_q);
 
@@ -1078,6 +1082,115 @@ int janas_m_hc_ng_begin(struct janas_llm_model *m, const int32_t *tokens,
     if (m->ng_layer >= m->n_layer)
         return 0;
     return ng_begin(m, m->cur, tokens, 0, n, pos0);
+}
+
+/* R43 PLE read_ahead: the rows the next block's tokens will read, by the
+   same hash as ng_rows, from tokens[pos0 .. pos0 + n) (the block on the
+   ring before pos0 for the context that reaches before it) */
+static int32_t ng_tok_ex(const struct janas_llm_model *m,
+                         const struct janas_seq *sq, const int32_t *tokens,
+                         uint32_t n, uint32_t pos0, uint32_t p)
+{
+    if (p >= pos0 && p - pos0 < n)
+        return tokens[p - pos0];
+    return ring_tok(m, sq, p);
+}
+
+static void ng_rows_ex(const struct janas_llm_model *m,
+                       const struct janas_seq *sq, const int32_t *tokens,
+                       uint32_t n, uint32_t pos0, uint32_t p, uint32_t *row)
+{
+    int64_t ctx[JANAS_NG_MAX_LEN];
+    ctx[0] = ng_tok_ex(m, sq, tokens, n, pos0, p);
+    int cut = 0;
+    for (uint32_t s = 1; s < m->ng_len; s++) {
+        int32_t t = !cut && p >= s
+                        ? ng_tok_ex(m, sq, tokens, n, pos0, p - s)
+                        : -1;
+        cut = cut || t < 0 || t == m->ng_eos;
+        ctx[s] = cut ? m->ng_eos : t;
+    }
+    for (uint32_t len = 2; len <= m->ng_len; len++) {
+        uint64_t mixed = (uint64_t)ctx[0] * m->ng_mult[0];
+        for (uint32_t j = 1; j < len; j++)
+            mixed ^= (uint64_t)ctx[j] * m->ng_mult[j];
+        for (uint32_t g = 0; g < m->ng_per; g++) {
+            uint32_t h = (len - 2) * m->ng_per + g;
+            row[h] = (uint32_t)(mixed % m->ng_vocab[h]) + m->ng_off[h];
+        }
+    }
+}
+
+struct ple_ahead_job {
+    struct janas_llm_model *m;
+    uint32_t *rows;
+    uint32_t nrows;
+    size_t rb;
+};
+
+static void *ple_ahead_main(void *arg)
+{
+    struct ple_ahead_job *j = arg;
+    struct janas_llm_model *m = j->m;
+    size_t rb = j->rb;
+    uint8_t *buf = malloc(rb + 64);
+    if (buf) {
+        uint64_t base = m->ng_tab->offset;
+        for (uint32_t i = 0; i < j->nrows; i++)
+            (void)janas_jns_pread(&m->j, buf, rb,
+                                  base + (uint64_t)j->rows[i] * rb);
+        free(buf);
+    }
+    free(j->rows);
+    free(j);
+    return NULL;
+}
+
+void janas_m_hc_ple_ahead(struct janas_llm_model *m, const int32_t *tokens,
+                          uint32_t n, uint32_t pos0, uint32_t t0,
+                          uint32_t count)
+{
+    if (!m || m->ng_layer >= m->n_layer || !m->ng_tab || m->ple_ram ||
+        m->ngl || t0 >= n || !count)
+        return;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("JANAS_PLE_AHEAD");
+        on = !e || atoi(e) != 0;
+    }
+    if (!on)
+        return;
+    if (m->ple_ahead_busy) {
+        pthread_join(m->ple_ahead_thr, NULL);
+        m->ple_ahead_busy = 0;
+    }
+    uint32_t heads = (m->ng_len - 1) * m->ng_per;
+    size_t rb = janas_qtype_row_bytes((int)m->ng_tab->type, m->ng_dim);
+    if (!heads || !rb || rb > 8192)
+        return;
+    if (count > n - t0)
+        count = n - t0;
+    size_t nrows = (size_t)count * heads;
+    uint32_t *rows = malloc(nrows * sizeof(*rows));
+    struct ple_ahead_job *j = malloc(sizeof(*j));
+    if (!rows || !j) {
+        free(rows);
+        free(j);
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++)
+        ng_rows_ex(m, m->cur, tokens, n, pos0, pos0 + t0 + i,
+                   rows + (size_t)i * heads);
+    j->m = m;
+    j->rows = rows;
+    j->nrows = (uint32_t)nrows;
+    j->rb = rb;
+    if (pthread_create(&m->ple_ahead_thr, NULL, ple_ahead_main, j) == 0)
+        m->ple_ahead_busy = 1;
+    else {
+        free(rows);
+        free(j);
+    }
 }
 
 /* the pieces of the pass (janas_llm_model_forward_parts), each on its own

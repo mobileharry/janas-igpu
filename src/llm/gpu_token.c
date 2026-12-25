@@ -648,9 +648,10 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     t->ffp = (md->ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     {
+        /* R43 accepted configuration is the single-pass A combo: the
+           two-pass precise path stays available as an opt-in experiment */
         const char *tp = getenv("JANAS_GPU_2PASS");
-        t->two_pass = tp ? atoi(tp) > 0
-                         : (chunk_prefill_on() && md->hc && md->n_expert);
+        t->two_pass = tp ? atoi(tp) > 0 : 0;
     }
     /* the constants the passes read (the router and recurrent layers'
        parameters, the n-gram embeddings' convolution) first, so the joined

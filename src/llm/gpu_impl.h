@@ -49,7 +49,7 @@
 #define MAX_XCACHE 8
 #define X_STAGE_BYTES                                                          \
     ((size_t)16 << 20) /* a 512-token block's experts: 10.5 MB */
-#define Y_STAGE_BYTES ((size_t)32 << 20)
+#define Y_STAGE_BYTES ((size_t)16 << 20) /* tight shared GPU heap */
 #define ROWS_PER_GROUP 64 /* local_size_x of the shader */
 #define NV_PER_GROUP 8    /* its NV */
 #define MV_NV 8           /* q4k_mv's */
@@ -199,6 +199,8 @@ struct janas_gpu {
     VkPipeline pipe_w8qd, pipe_w8qg;
     VkShaderModule sm_w5kd, sm_w5kg; /* R43: Q5_K W8 dense decode + GEMM */
     VkPipeline pipe_w5kd, pipe_w5kg;
+    VkShaderModule sm_w4kd; /* R43: Q4_K W8 dense decode (same GEMM) */
+    VkPipeline pipe_w4kd;
     struct stage w8s; /* R41: Q8_0 W8 dense weight staging */
     /* R42: cached mixer command buffer W8 slots (owner decodes, other
        blocks reuse; slot_off reset for each recording) */

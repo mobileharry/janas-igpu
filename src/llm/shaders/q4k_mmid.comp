@@ -47,39 +47,39 @@ void main()
     [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;
     uint npass = p.q2off != 0u ? 2u : 1u;
-    for (uint pass = 0; pass < npass; pass++) {
-        U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
-        for (uint g0 = 0; g0 < ngroups; g0 += KS) {
-            {
-                uint iqs = id % 4u, rw = id / 4u;
-                uint r = min(r0 + rw, p.rows - 1u);
-                [[unroll]] for (uint kk = 0; kk < KS; kk += 2u) {
-                    uint g = g0 + kk, b = g / 8u, j = g % 8u;
-                    uint blk = (r * p.nb + b) * WB;
-                    uint wq = blk * 4u + 4u + (j / 2u) * 8u + 2u * iqs;
-                    uint w0 = W1.v[wq], w1 = W1.v[wq + 1u];
-                    saq[((kk * BM + rw) * SA) + iqs] =
-                        (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
-                    saq[(((kk + 1u) * BM + rw) * SA) + iqs] =
-                        ((w0 >> 4) & 0x0f0f0f0fu) |
-                        (((w1 >> 4) & 0x0f0f0f0fu) << 4);
-                    if (iqs == 0u) {
-                        uvec4 hd = W4.v[blk];
-                        vec2 dd = unpackHalf2x16(hd.x);
-                        [[unroll]] for (uint h = 0; h < 2u; h++) {
-                            uint jh = j + h, jj = jh % 4u;
-                            int sc = jh < 4u ? int(bitfieldExtract(hd.y, int(8u * jj), 6))
-                                             : int(bitfieldExtract(hd.w, int(8u * jj), 4) |
-                                                   (bitfieldExtract(hd.y, int(8u * jj + 6u), 2) << 4));
-                            int mn = jh < 4u ? int(bitfieldExtract(hd.z, int(8u * jj), 6))
-                                             : int(bitfieldExtract(hd.w, int(8u * jj + 4u), 4) |
-                                                   (bitfieldExtract(hd.z, int(8u * jj + 6u), 2) << 4));
-                            sad_m[(kk + h) * BM + rw] = dd.x * float(sc);
-                            sad_n[(kk + h) * BM + rw] = dd.y * float(mn);
-                        }
+    for (uint g0 = 0; g0 < ngroups; g0 += KS) {
+        {
+            uint iqs = id % 4u, rw = id / 4u;
+            uint r = min(r0 + rw, p.rows - 1u);
+            [[unroll]] for (uint kk = 0; kk < KS; kk += 2u) {
+                uint g = g0 + kk, b = g / 8u, j = g % 8u;
+                uint blk = (r * p.nb + b) * WB;
+                uint wq = blk * 4u + 4u + (j / 2u) * 8u + 2u * iqs;
+                uint w0 = W1.v[wq], w1 = W1.v[wq + 1u];
+                saq[((kk * BM + rw) * SA) + iqs] =
+                    (w0 & 0x0f0f0f0fu) | ((w1 & 0x0f0f0f0fu) << 4);
+                saq[(((kk + 1u) * BM + rw) * SA) + iqs] =
+                    ((w0 >> 4) & 0x0f0f0f0fu) |
+                    (((w1 >> 4) & 0x0f0f0f0fu) << 4);
+                if (iqs == 0u) {
+                    uvec4 hd = W4.v[blk];
+                    vec2 dd = unpackHalf2x16(hd.x);
+                    [[unroll]] for (uint h = 0; h < 2u; h++) {
+                        uint jh = j + h, jj = jh % 4u;
+                        int sc = jh < 4u ? int(bitfieldExtract(hd.y, int(8u * jj), 6))
+                                         : int(bitfieldExtract(hd.w, int(8u * jj), 4) |
+                                               (bitfieldExtract(hd.y, int(8u * jj + 6u), 2) << 4));
+                        int mn = jh < 4u ? int(bitfieldExtract(hd.z, int(8u * jj), 6))
+                                         : int(bitfieldExtract(hd.w, int(8u * jj + 4u), 4) |
+                                               (bitfieldExtract(hd.z, int(8u * jj + 6u), 2) << 4));
+                        sad_m[(kk + h) * BM + rw] = dd.x * float(sc);
+                        sad_n[(kk + h) * BM + rw] = dd.y * float(mn);
                     }
                 }
             }
+        }
+        for (uint pass = 0; pass < npass; pass++) {
+            U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
             [[unroll]] for (uint it = 0; it < 4u; it++) {
                 uint t = id + it * 256u;
                 uint v = t / 8u, rem = t % 8u, k = rem / 2u, iqs = rem % 2u;

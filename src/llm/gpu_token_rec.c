@@ -188,9 +188,18 @@ int janas_gt_rec_product(struct janas_gpu *g, struct janas_gpu_tok *t,
         const char *e = getenv("JANAS_W8_DENSE");
         w8_dense_on = e ? atoi(e) != 0 : 1;
     }
-    if (w8_q5_on && w8_dense_on && janas_gpu_fast_prompt() &&
-        k.type == JANAS_Q5_K && n >= JANAS_GPU_FAST_N && xoff == 0 &&
-        k.rows && k.cols % JANAS_QK == 0 && g->pipe_w5kd && g->pipe_w5kg) {
+    static int w8_q4_on = -1;
+    if (w8_q4_on < 0) {
+        const char *e = getenv("JANAS_W8_Q4K");
+        w8_q4_on = e ? atoi(e) != 0 : 1;
+    }
+    int w8k = (k.type == JANAS_Q5_K && w8_q5_on && g->pipe_w5kd &&
+               g->pipe_w5kg) ||
+              (k.type == JANAS_Q4_K && w8_q4_on && g->pipe_w4kd &&
+               g->pipe_w5kg);
+    if (w8_dense_on && janas_gpu_fast_prompt() && w8k &&
+        n >= JANAS_GPU_FAST_N && xoff == 0 && k.rows &&
+        k.cols % JANAS_QK == 0) {
         /* the W8 dense staging buffer holds 64 MiB: a larger matrix stays
            on the generic path with the blocks-of-256 activations */
         size_t groups = (k.rows + 15) / 16, nsb = k.cols / JANAS_QK;

@@ -156,7 +156,7 @@ struct push_hn {
 };
 struct push_hup {
     uint32_t w[2], x[2], res[2], rinv[2], xn[2], nw[2], out[2];
-    uint32_t n, dm, hc, mode;
+    uint32_t n, dm, hc, mode, q2off;
 };
 struct push_ha {
     uint32_t x[2], xb[2];
@@ -350,6 +350,7 @@ struct janas_gpu_tok {
     int join_rec;          /* recording a joined group's segments */
     int w8_on;             /* joined stage's plan/experts on the W8 layout */
     int w8_owner;          /* R42: this block's mixer CB is slot 0 owner */
+    int w8_group;          /* R43: layer-major group W8 dense decode reuse */
     /* R42: expert-plan prefetch masks: the current prompt's union across
        groups, the previous prompt's union for a new prompt's first group */
     uint8_t *lp_cur, *lp_prev_prompt;

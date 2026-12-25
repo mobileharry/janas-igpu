@@ -1978,8 +1978,8 @@ static void group_profile_print(struct janas_gpu *g, struct janas_gpu_tok *t,
    once over the group's tokens, and each block's result goes back into its
    slot. */
 struct join_ws {
-    uint32_t q256, q32, pe, pw, shw, sh, xg, egu, eh, dout, gt, inv, tab1,
-        tab2, ind, yd, w8, gu, h, h32;
+    uint32_t q256, q32, q256b, q32b, pe, pw, shw, sh, xg, xgb, egu, eh, eh2,
+        dout, gt, inv, tab1, tab2, ind, yd, w8, gu, h, h32, h2, h32b;
 };
 
 static int join_layout(const struct janas_gpu_tok *t,
@@ -2012,12 +2012,40 @@ static int join_layout(const struct janas_gpu_tok *t,
            tb2w = ((size_t)t->tiles2 + 4 * 1120) * 16;
     size_t dead0 = (at + 255) / 256 * 256;
     at = dead0;
-    JT(q256, q);
-    JT(q32, q);
+    if (t->grp_persist) {
+        /* the persistent group area holds q256/q32 (and their residual
+           layouts) contiguously, in the same order as the workspace:
+           no copy or duplicate needed */
+        w->q256 = w->q32 = w->q256b = w->q32b = 0;
+    } else {
+        JT(q256, q);
+        JT(q32, q);
+        if (t->two_pass) {
+            JT(q256b, q);
+            JT(q32b, q);
+        }
+    }
     JT(gu, (size_t)n * t->ffp * 2 * 4);
     JT(h, (size_t)n * t->ffp / JANAS_QK * 320);
-    JT(h32, (size_t)n * t->ffp / JANAS_QK * 320);
+    int x32w = join_need32(md) || md->hd_block;
+    if (x32w) {
+        JT(h32, (size_t)n * t->ffp / JANAS_QK * 320);
+        if (t->two_pass)
+            JT(h32b, (size_t)n * t->ffp / JANAS_QK * 320);
+        else
+            w->h32b = 0;
+    } else {
+        w->h32 = w->h32b = 0;
+    }
+    if (t->two_pass)
+        JT(h2, (size_t)n * t->ffp / JANAS_QK * 320);
+    else
+        w->h2 = 0;
     JT(xg, np * nbd * 320);
+    if (t->two_pass)
+        JT(xgb, np * nbd * 320);
+    else
+        w->xgb = 0;
     JT(egu, np * t->effp * 2 * 4);
     JT(tab1, tb1 > tb1w ? tb1 : tb1w);
     if (dead0 + dout_b > limit)
@@ -2030,11 +2058,26 @@ static int join_layout(const struct janas_gpu_tok *t,
     JT(shw, (size_t)n * 4);
     JT(sh, (size_t)n * md->dm * 4);
     JT(eh, np * (t->effp / JANAS_QK) * 320);
+    w->eh2 = 0;
     JT(gt, np * 4);
     JT(inv, np * 4);
     JT(tab2, tb2 > tb2w ? tb2 : tb2w);
     JT(ind, 256);
-    JT(yd, (size_t)n * md->dm * 4);
+    if (t->grp_persist) {
+        /* the combined output goes straight into the persistent group
+           yd area (run_group sets ws.yd after this call), so no workspace
+           is needed; eh2 can use that area too, it is overwritten by the
+           combine after down has read it */
+        w->yd = (uint32_t)t->o_grp_yd;
+        w->eh2 = t->two_pass ? w->yd : 0;
+    } else {
+        JT(yd, (size_t)n * md->dm * 4);
+        if (t->two_pass) {
+            if (np * (t->effp / JANAS_QK) * 320 > (size_t)n * md->dm * 4)
+                return -1;
+            w->eh2 = w->yd;
+        }
+    }
     /* W8: 64 experts' gate and up weights and inferzero-layout headers */
     size_t wb = (size_t)md->eff * md->dm,
            sb = (size_t)md->eff * (md->dm / 256) * 40;
@@ -2053,12 +2096,14 @@ static int join_layer(struct janas_gpu *g, struct janas_gpu_tok *t,
                       int submit)
 {
     size_t
-        sv_q256 = t->o_q256, sv_q32 = t->o_q32, sv_pe = t->o_pe,
-        sv_pw = t->o_pw, sv_shw = t->o_shw, sv_sh = t->o_sh, sv_xg = t->o_xg,
-        sv_egu = t->o_egu, sv_eh = t->o_eh, sv_dout = t->o_dout,
-        sv_gt = t->o_gt, sv_inv = t->o_inv, sv_tab1 = t->o_tab1,
-        sv_tab2 = t->o_tab2, sv_ind = t->o_ind, sv_yd = t->o_yd,
-        sv_gu = t->o_gu, sv_h = t->o_h, sv_h32 = t->o_h32;
+        sv_q256 = t->o_q256, sv_q32 = t->o_q32, sv_q256b = t->o_q256b,
+        sv_q32b = t->o_q32b, sv_pe = t->o_pe, sv_pw = t->o_pw,
+        sv_shw = t->o_shw, sv_sh = t->o_sh, sv_xg = t->o_xg,
+        sv_xgb = t->o_xgb, sv_egu = t->o_egu, sv_eh = t->o_eh,
+        sv_eh2 = t->o_eh2, sv_dout = t->o_dout, sv_gt = t->o_gt,
+        sv_inv = t->o_inv, sv_tab1 = t->o_tab1, sv_tab2 = t->o_tab2,
+        sv_ind = t->o_ind, sv_yd = t->o_yd, sv_gu = t->o_gu, sv_h = t->o_h,
+        sv_h32 = t->o_h32, sv_h2 = t->o_h2, sv_h32b = t->o_h32b;
     size_t qstride = (size_t)md->dm / JANAS_QK * 320;
     size_t per = t->stash_per;
     size_t off_q256 = 0, off_q32 = 0, off_pe = 0, off_pw = 0, off_shw = 0,
@@ -2117,19 +2162,23 @@ static int join_layer(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* the joined offsets take the helpers' fields; put them back after */
     if (t->grp_persist) {
         t->o_q256 = t->o_grp_q256, t->o_q32 = t->o_grp_q32;
+        t->o_q256b = t->o_grp_q256b, t->o_q32b = t->o_grp_q32b;
         t->o_pe = t->o_grp_pe, t->o_pw = t->o_grp_pw;
         t->o_shw = t->o_grp_shw;
     } else {
         t->o_q256 = w->q256, t->o_q32 = w->q32;
+        t->o_q256b = w->q256b, t->o_q32b = w->q32b;
         t->o_pe = w->pe, t->o_pw = w->pw;
         t->o_shw = w->shw;
     }
     t->o_sh = w->sh;
-    t->o_xg = w->xg, t->o_egu = w->egu, t->o_eh = w->eh,
+    t->o_xg = w->xg, t->o_xgb = w->xgb;
+    t->o_egu = w->egu, t->o_eh = w->eh, t->o_eh2 = w->eh2;
     t->o_dout = w->dout;
     t->o_gt = w->gt, t->o_inv = w->inv;
     t->o_tab1 = w->tab1, t->o_tab2 = w->tab2, t->o_ind = w->ind;
     t->o_gu = w->gu, t->o_h = w->h, t->o_h32 = w->h32;
+    t->o_h2 = w->h2, t->o_h32b = w->h32b;
     VkPipeline bound = VK_NULL_HANDLE;
     t->w8_base = t->buf.addr + w->w8;
     t->w8_at = t->at.addr + (uint64_t)l * md->n_expert * 48;
@@ -2144,13 +2193,16 @@ static int join_layer(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_gt_rec_experts(g, t, md, ly, &bound, t->buf.addr + w->yd, n, 0);
     t->w8_on = 0;
     t->o_q256 = sv_q256, t->o_q32 = sv_q32;
+    t->o_q256b = sv_q256b, t->o_q32b = sv_q32b;
     t->o_pe = sv_pe, t->o_pw = sv_pw;
     t->o_shw = sv_shw, t->o_sh = sv_sh;
-    t->o_xg = sv_xg, t->o_egu = sv_egu, t->o_eh = sv_eh,
+    t->o_xg = sv_xg, t->o_xgb = sv_xgb;
+    t->o_egu = sv_egu, t->o_eh = sv_eh, t->o_eh2 = sv_eh2;
     t->o_dout = sv_dout;
     t->o_gt = sv_gt, t->o_inv = sv_inv;
     t->o_tab1 = sv_tab1, t->o_tab2 = sv_tab2, t->o_ind = sv_ind;
     t->o_gu = sv_gu, t->o_h = sv_h, t->o_h32 = sv_h32;
+    t->o_h2 = sv_h2, t->o_h32b = sv_h32b;
     /* each block's result back into its stash slot, or straight into the
        persistent group yd area where the mixer reads it */
     if (!t->grp_persist) {
@@ -2333,14 +2385,15 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
     const char *we = getenv("JANAS_MOE_W8");
     int use_w8 = g->pipe_idxd && g->pipe_idxw && we && atoi(we) > 0;
     int joined = je && atoi(je) != 0 && md->hc && md->n_expert &&
-                 t->layer_plan && t->p_pl && md->n_layer >= 2 && !t->two_pass;
-    struct join_ws ws;
+                 t->layer_plan && t->p_pl && md->n_layer >= 2 &&
+                 (!t->two_pass || t->grp_persist);
+    struct join_ws ws = {0};
     uint32_t total = 0;
     for (uint32_t b = 0; b < nbk && joined; b++)
         total += len[b];
     t->grp_tokens = total;
     if (joined && join_layout(t, md, total, &ws, use_w8) != 0) {
-        if (t->stash_slim) {
+        if (t->stash_slim && !t->two_pass) {
             t->stash_slim = 0;
             t->grp_persist = 0;
             uint32_t lm = 0;
@@ -2599,8 +2652,10 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
         t->join_rec = 0;
         t->moe_joined = 0;
     } else {
+        t->w8_group = 0;
         for (uint32_t s = 0; s < t->n_seg; s++)
             for (uint32_t b = 0; b < nbk; b++) {
+                grp_set_off(t, pref[b]);
                 if (!s && in(ctx, b) != 0)
                     return -1;
                 uint32_t first = b + 1 < nbk ? len[b] : len[b] - 1;
@@ -2633,6 +2688,7 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                     return -1;
                 g_stash_s += gt_now() - z0;
             }
+        t->w8_group = 0;
     }
     if (t->lp_used && t->lp_prev) {
         memcpy(t->lp_prev, t->lp_used, (size_t)md->n_layer * 64u);

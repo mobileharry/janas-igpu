@@ -121,9 +121,8 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
         janas_gt_addr_of(g, norm, (size_t)hd * 4);
     VkDeviceAddress up_addr = janas_gt_addr_of(
         g, up, janas_gt_hc_bytes(uk, hd, r));
-    int use_upmix = q8 && !w8two && dm == 2048 && hc == 4 && r == 256 &&
-                    uk == 2 && nw_addr && up_addr &&
-                    !getenv("JANAS_HC_UPMIX_OFF");
+    int use_upmix = q8 && dm == 2048 && hc == 4 && r == 256 && uk == 2 &&
+                    nw_addr && up_addr && !getenv("JANAS_HC_UPMIX_OFF");
     struct push_hn pn = {.d = dm, .hc = hc, .eps = md->eps};
     janas_g_push_addr(pn.res, B + t->o_res);
     janas_g_push_addr(pn.w, nw_addr);
@@ -194,9 +193,11 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
             q8 ? 1.0f / (float)hc : 0.0f);
     janas_g_compute_barrier(g);
     if (use_upmix) {
-        janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32, 0, r,
-                             n, 0.0f);
-        struct push_hup pu = {.n = n, .dm = dm, .hc = hc, .mode = 1u};
+        janas_gt_rec_quant32(g, t, bound, B + t->o_lo, B + t->o_hcq32,
+                             w8two ? B + t->o_hcq32b : 0, r, n, 0.0f);
+        struct push_hup pu = {
+            .n = n, .dm = dm, .hc = hc, .mode = 1u,
+            .q2off = w8two ? (uint32_t)(t->o_hcq32b - t->o_hcq32) : 0u};
         janas_g_push_addr(pu.w, up_addr);
         janas_g_push_addr(pu.x, B + t->o_hcq32);
         janas_g_push_addr(pu.res, B + t->o_res);

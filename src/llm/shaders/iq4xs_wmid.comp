@@ -66,10 +66,9 @@ void main()
     [[unroll]] for (uint i = 0; i < 32u; i++) sums[i] = 0.0;
     uint ngroups = p.nb * 8u;
     uint npass = p.q2off != 0u ? 2u : 1u;
-    for (uint pass = 0; pass < npass; pass++) {
-    U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
     for (uint g0 = 0; g0 < ngroups; g0 += KS) {
-        /* weights: one (row, group, word) a thread and pass */
+        /* weights: one (row, group, word) a thread, loaded once for both
+           activation passes */
         [[unroll]] for (uint it = 0; it < 8u; it++) {
             uint t = id + it * 256u;
             uint rw = t / 32u, rem = t % 32u, k = rem / 8u, wi = rem % 8u;
@@ -94,48 +93,50 @@ void main()
                       (((sh >> (2u * ib)) & 3u) << 4);
             sad[k * BM + rw] = d * float(int(ls) - 32);
         }
-        /* activations: 128 vectors, 2 words each group's quants */
-        [[unroll]] for (uint it = 0; it < 4u; it++) {
-            uint t = id + it * 256u;
-            uint v = t / 8u, rem = t % 8u, k = rem / 2u, iqs = rem % 2u;
-            uint vv = min(v0 + v, nv - 1u);
-            uint g = g0 + k, b = g / 8u, j = g % 8u;
-            uint xo = (vv * p.nb + b) * XB;
-            uvec4 q = X.v[xo + 2u * j + iqs];
-            uint bi = (k * BN + v) * 8u + 4u * iqs;
-            sbq[bi] = int(q.x);
-            sbq[bi + 1u] = int(q.y);
-            sbq[bi + 2u] = int(q.z);
-            sbq[bi + 3u] = int(q.w);
-            if (iqs == 0u)
-                sbd[k * BN + v] = uintBitsToFloat(X.v[xo + 18u].x);
-        }
-        barrier();
-        if (v0 + vq < nv) {
-            for (uint k = 0; k < KS; k++) {
-                uint ca[2][8];
-                float da[2];
-                [[unroll]] for (uint r = 0; r < 2u; r++) {
-                    uint a = (k * BM + rl + r * 32u) * SA;
-                    [[unroll]] for (uint i = 0; i < 8u; i++) ca[r][i] = saq[a + i];
-                    da[r] = sad[k * BM + rl + r * 32u];
-                }
-                [[unroll]] for (uint c = 0; c < 16u; c++) {
-                    uint bo = (k * BN + vq + c) * 8u;
-                    int qb[8];
-                    [[unroll]] for (uint i = 0; i < 8u; i++) qb[i] = sbq[bo + i];
-                    float d8 = sbd[k * BN + vq + c];
+        for (uint pass = 0; pass < npass; pass++) {
+            U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
+            /* activations: 128 vectors, 2 words each group's quants */
+            [[unroll]] for (uint it = 0; it < 4u; it++) {
+                uint t = id + it * 256u;
+                uint v = t / 8u, rem = t % 8u, k = rem / 2u, iqs = rem % 2u;
+                uint vv = min(v0 + v, nv - 1u);
+                uint g = g0 + k, b = g / 8u, j = g % 8u;
+                uint xo = (vv * p.nb + b) * XB;
+                uvec4 q = X.v[xo + 2u * j + iqs];
+                uint bi = (k * BN + v) * 8u + 4u * iqs;
+                sbq[bi] = int(q.x);
+                sbq[bi + 1u] = int(q.y);
+                sbq[bi + 2u] = int(q.z);
+                sbq[bi + 3u] = int(q.w);
+                if (iqs == 0u)
+                    sbd[k * BN + v] = uintBitsToFloat(X.v[xo + 18u].x);
+            }
+            barrier();
+            if (v0 + vq < nv) {
+                for (uint k = 0; k < KS; k++) {
+                    uint ca[2][8];
+                    float da[2];
                     [[unroll]] for (uint r = 0; r < 2u; r++) {
-                        int q = 0;
-                        [[unroll]] for (uint i = 0; i < 8u; i++)
-                            q += dotPacked4x8EXT(int(ca[r][i]), qb[i]);
-                        sums[c * 2u + r] += d8 * da[r] * float(q);
+                        uint a = (k * BM + rl + r * 32u) * SA;
+                        [[unroll]] for (uint i = 0; i < 8u; i++) ca[r][i] = saq[a + i];
+                        da[r] = sad[k * BM + rl + r * 32u];
+                    }
+                    [[unroll]] for (uint c = 0; c < 16u; c++) {
+                        uint bo = (k * BN + vq + c) * 8u;
+                        int qb[8];
+                        [[unroll]] for (uint i = 0; i < 8u; i++) qb[i] = sbq[bo + i];
+                        float d8 = sbd[k * BN + vq + c];
+                        [[unroll]] for (uint r = 0; r < 2u; r++) {
+                            int q = 0;
+                            [[unroll]] for (uint i = 0; i < 8u; i++)
+                                q += dotPacked4x8EXT(int(ca[r][i]), qb[i]);
+                            sums[c * 2u + r] += d8 * da[r] * float(q);
+                        }
                     }
                 }
             }
+            barrier();
         }
-        barrier();
-    }
     }
     [[unroll]] for (uint c = 0; c < 16u; c++)
         [[unroll]] for (uint r = 0; r < 2u; r++) {

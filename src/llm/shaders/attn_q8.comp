@@ -46,7 +46,7 @@ layout(push_constant) uniform P {
     float scale;
 } p;
 
-shared uint tile[2u * BLK_U];
+shared uint tile[4u * BLK_U];
 
 uvec4 tile_pack_p(int q, uint lane)
 {
@@ -108,25 +108,42 @@ void main()
         b_first = f0 / 16u;
     }
     uint b_last = last / 16u;
-
+    /* R43: double-buffered shared tile; the next 16-key block is fetched
+       into registers while the current one is computed */
+    uint rk[2], rv[2];
+    {
+        uint t0 = b_first * 16u;
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            uint ix = lid + j * 512u;
+            uint word = ix >> 4u, key = ix & 15u;
+            uint kkey = t0 + key;
+            rk[j] = kkey < cap ? KCB.v[(g * cap + kkey) * KW + word] : 0u;
+            rv[j] = VCB.v[(g * nbc + b_first) * BLK_U + ix];
+        }
+    }
     for (uint b = b_first; b <= b_last; b++) {
-        if (b > b_first)
-            barrier();
         uint t0 = b * 16u;
+        uint tb = (b & 1u) * 2u * BLK_U;
         /* one 16-key block into the shared tiles: K as Q8_K4 [word / 4]
            [key][word % 4], V as [dim][4 key groups]; 512 threads each
            fetch 2 K words and 2 V words */
         [[unroll]] for (uint j = 0u; j < 2u; j++) {
             uint ix = lid + j * 512u;
             uint word = ix >> 4u, key = ix & 15u;
-            uint kkey = t0 + key;
-            uint kval = 0u;
-            if (kkey < cap)
-                kval = KCB.v[(g * cap + kkey) * KW + word];
-            tile[(((word >> 2u) * 16u + key) * 4u) + (word & 3u)] = kval;
-            tile[BLK_U + ix] = VCB.v[(g * nbc + b) * BLK_U + ix];
+            tile[tb + (((word >> 2u) * 16u + key) * 4u) + (word & 3u)] = rk[j];
+            tile[tb + BLK_U + ix] = rv[j];
         }
         barrier();
+        if (b < b_last) {
+            uint nb = b + 1u, nt0 = nb * 16u;
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                uint ix = lid + j * 512u;
+                uint word = ix >> 4u, key = ix & 15u;
+                uint kkey = nt0 + key;
+                rk[j] = kkey < cap ? KCB.v[(g * cap + kkey) * KW + word] : 0u;
+                rv[j] = VCB.v[(g * nbc + nb) * BLK_U + ix];
+            }
+        }
         if (!act_ok || t0 > hi || t0 + 15u < lo)
             continue;
         uint kkey = t0 + lane;
@@ -148,7 +165,7 @@ void main()
             acc[r] = 0;
         [[unroll]] for (uint c = 0u; c < KC; c++)
             [[unroll]] for (uint wq = 0u; wq < 4u; wq++) {
-                uint kb = (((c * 4u + wq) * 16u + lane) * 4u);
+                uint kb = tb + (((c * 4u + wq) * 16u + lane) * 4u);
                 uint k0 = tile[kb], k1 = tile[kb + 1u],
                      k2 = tile[kb + 2u], k3 = tile[kb + 3u];
                 [[unroll]] for (uint r = 0u; r < HS; r++) {
@@ -199,7 +216,7 @@ void main()
         }
         [[unroll]] for (uint i = 0u; i < DPL; i++) {
             uint dim = 16u * i + lane;
-            uint vb = BLK_U + dim * 4u;
+            uint vb = tb + BLK_U + dim * 4u;
             uint vx = tile[vb], vy = tile[vb + 1u],
                  vz = tile[vb + 2u], vw = tile[vb + 3u];
             int a[HS];

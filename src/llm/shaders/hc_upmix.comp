@@ -29,8 +29,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO
 // res, xn: [n][hc][dm] floats; rinv: [n][hc]; nw: [hc][dm]; out: [n][dm]
 layout(push_constant) uniform P {
     uvec2 w, x, res, rinv, xn, nw, out_;
-    uint n, dm, hc, mode;
+    uint n, dm, hc, mode, q2off;
 } p;
+
+uvec2 addv(uvec2 a, uint o)
+{
+    uint c, lo = uaddCarry(a.x, o, c);
+    return uvec2(lo, a.y + c);
+}
 
 shared uint sw[HC * 8u * 8u * COLS];
 shared float swd[HC * 8u * COLS];
@@ -66,8 +72,7 @@ void main()
         uint low = hword(W, off, 0u) & 0xffffu;
         swd[(c * 8u + g) * COLS + colw] = unpackHalf2x16(low).x;
     }
-    barrier();
-    U4 X = U4(p.x);
+    U4 X0 = U4(p.x);
     F RES = F(p.res), RINV = F(p.rinv), XN = F(p.xn), NW = F(p.nw);
     FO O = FO(p.out_);
     bool resmode = (p.mode & 1u) != 0u;
@@ -79,32 +84,6 @@ void main()
         nw3 = NW.v[3u * p.dm + ig];
     }
     for (uint t0 = 0; t0 < p.n; t0 += TOKS) {
-        /* the batch's activations: 32 q32 blocks, one a token */
-        [[unroll]] for (uint q = 0; q < 4u; q++) {
-            uint idx = tid + q * 128u;
-            uint tok = idx >> 4, uq = idx & 15u;
-            uint tg = t0 + tok;
-            uvec4 v = uvec4(0u);
-            if (tg < p.n)
-                v = X.v[tg * 20u + uq];
-            uint base = tok * 64u + uq * 4u;
-            sa[base] = v.x;
-            sa[base + 1u] = v.y;
-            sa[base + 2u] = v.z;
-            sa[base + 3u] = v.w;
-        }
-        if (tid < 64u) {
-            uint tok = tid >> 1, hd2 = tid & 1u;
-            uint tg = t0 + tok;
-            uvec4 dq = uvec4(0u);
-            if (tg < p.n)
-                dq = X.v[tg * 20u + 18u + hd2];
-            uint b = tok * 8u + hd2 * 4u;
-            sda[b] = uintBitsToFloat(dq.x);
-            sda[b + 1u] = uintBitsToFloat(dq.y);
-            sda[b + 2u] = uintBitsToFloat(dq.z);
-            sda[b + 3u] = uintBitsToFloat(dq.w);
-        }
         {
             uint tok = tid >> 2, cc = tid & 3u;
             uint tg = t0 + tok;
@@ -113,37 +92,68 @@ void main()
                 rv = RINV.v[tg * p.hc + cc];
             sri[tid] = rv;
         }
-        barrier();
         float gate[4][4];
         [[unroll]] for (uint k = 0; k < 4u; k++)
             [[unroll]] for (uint c = 0; c < 4u; c++)
                 gate[k][c] = 0.0;
-        for (uint g = 0; g < 8u; g++) {
-            int acc[4][4];
-            [[unroll]] for (uint k = 0; k < 4u; k++)
-                [[unroll]] for (uint c = 0; c < 4u; c++)
-                    acc[k][c] = 0;
-            [[unroll]] for (uint w = 0; w < 8u; w++) {
-                uint w0 = sw[((0u * 8u + g) * 8u + w) * COLS + col];
-                uint w1 = sw[((1u * 8u + g) * 8u + w) * COLS + col];
-                uint w2 = sw[((2u * 8u + g) * 8u + w) * COLS + col];
-                uint w3 = sw[((3u * 8u + g) * 8u + w) * COLS + col];
+        uint npass = p.q2off != 0u ? 2u : 1u;
+        for (uint pass = 0; pass < npass; pass++) {
+            U4 X = U4(pass == 0u ? p.x : addv(p.x, p.q2off));
+            /* the batch's activations: 32 q32 blocks, one a token */
+            [[unroll]] for (uint q = 0; q < 4u; q++) {
+                uint idx = tid + q * 128u;
+                uint tok = idx >> 4, uq = idx & 15u;
+                uint tg = t0 + tok;
+                uvec4 v = uvec4(0u);
+                if (tg < p.n)
+                    v = X.v[tg * 20u + uq];
+                uint base = tok * 64u + uq * 4u;
+                sa[base] = v.x;
+                sa[base + 1u] = v.y;
+                sa[base + 2u] = v.z;
+                sa[base + 3u] = v.w;
+            }
+            if (tid < 64u) {
+                uint tok = tid >> 1, hd2 = tid & 1u;
+                uint tg = t0 + tok;
+                uvec4 dq = uvec4(0u);
+                if (tg < p.n)
+                    dq = X.v[tg * 20u + 18u + hd2];
+                uint b = tok * 8u + hd2 * 4u;
+                sda[b] = uintBitsToFloat(dq.x);
+                sda[b + 1u] = uintBitsToFloat(dq.y);
+                sda[b + 2u] = uintBitsToFloat(dq.z);
+                sda[b + 3u] = uintBitsToFloat(dq.w);
+            }
+            barrier();
+            for (uint g = 0; g < 8u; g++) {
+                int acc[4][4];
+                [[unroll]] for (uint k = 0; k < 4u; k++)
+                    [[unroll]] for (uint c = 0; c < 4u; c++)
+                        acc[k][c] = 0;
+                [[unroll]] for (uint w = 0; w < 8u; w++) {
+                    uint w0 = sw[((0u * 8u + g) * 8u + w) * COLS + col];
+                    uint w1 = sw[((1u * 8u + g) * 8u + w) * COLS + col];
+                    uint w2 = sw[((2u * 8u + g) * 8u + w) * COLS + col];
+                    uint w3 = sw[((3u * 8u + g) * 8u + w) * COLS + col];
+                    [[unroll]] for (uint k = 0; k < 4u; k++) {
+                        uint tok = tgp * 4u + k;
+                        int xv = int(sa[tok * 64u + g * 8u + w]);
+                        acc[k][0] += dotPacked4x8EXT(int(w0), xv);
+                        acc[k][1] += dotPacked4x8EXT(int(w1), xv);
+                        acc[k][2] += dotPacked4x8EXT(int(w2), xv);
+                        acc[k][3] += dotPacked4x8EXT(int(w3), xv);
+                    }
+                }
                 [[unroll]] for (uint k = 0; k < 4u; k++) {
                     uint tok = tgp * 4u + k;
-                    int xv = int(sa[tok * 64u + g * 8u + w]);
-                    acc[k][0] += dotPacked4x8EXT(int(w0), xv);
-                    acc[k][1] += dotPacked4x8EXT(int(w1), xv);
-                    acc[k][2] += dotPacked4x8EXT(int(w2), xv);
-                    acc[k][3] += dotPacked4x8EXT(int(w3), xv);
+                    float xd = sda[tok * 8u + g];
+                    [[unroll]] for (uint c = 0; c < 4u; c++)
+                        gate[k][c] += swd[(c * 8u + g) * COLS + col] * xd *
+                                      float(acc[k][c]);
                 }
             }
-            [[unroll]] for (uint k = 0; k < 4u; k++) {
-                uint tok = tgp * 4u + k;
-                float xd = sda[tok * 8u + g];
-                [[unroll]] for (uint c = 0; c < 4u; c++)
-                    gate[k][c] += swd[(c * 8u + g) * COLS + col] * xd *
-                                  float(acc[k][c]);
-            }
+            barrier();
         }
         [[unroll]] for (uint k = 0; k < 4u; k++) {
             uint tok = tgp * 4u + k;

@@ -969,6 +969,12 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         at += (qb + 255) / 256 * 256;
         t->o_grp_q32 = at;
         at += (qb + 255) / 256 * 256;
+        if (t->two_pass) {
+            t->o_grp_q256b = at;
+            at += (qb + 255) / 256 * 256;
+            t->o_grp_q32b = at;
+            at += (qb + 255) / 256 * 256;
+        }
         t->o_grp_pe = at;
         at += (pb + 255) / 256 * 256;
         t->o_grp_pw = at;
@@ -1578,10 +1584,13 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
     }
     VkCommandBufferBeginInfo bb = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = 0};
-    if (g->vkBeginCommandBuffer(g->cb, &bb) != VK_SUCCESS) {
+    VkResult vbr = g->vkBeginCommandBuffer(g->cb, &bb);
+    if (vbr != VK_SUCCESS) {
         if (getenv("JANAS_GPU_VERBOSE"))
-            fprintf(stderr, "gpu record: vkBeginCommandBuffer failed n=%u seg=%d part=%d\n",
-                    n, seg, part);
+            fprintf(stderr,
+                    "gpu record: vkBeginCommandBuffer failed n=%u seg=%d "
+                    "part=%d r=%d\n",
+                    n, seg, part, (int)vbr);
         return -1;
     }
     VkPipeline bound = VK_NULL_HANDLE;
@@ -1889,7 +1898,9 @@ int janas_gt_make_cb(struct janas_gpu *g, struct janas_gpu_tok *t,
     t->rec_nch = nch;
     int prev_mode = g->w8_cache_mode;
     uint32_t prev_off = g->w8_slot_off;
-    int own = t->join_rec && t->moe_joined;
+    int own = (t->join_rec && t->moe_joined) || t->w8_group;
+    if (own && g->w8s.bytes < (40u << 20))
+        own = 0; /* tight stage: decode each matrix into slot 0 */
     g->w8_cache_mode = own ? (t->w8_owner ? 1 : 2) : 0;
     g->w8_slot_off = 0;
     int rc = record(g, t, md, n, first, hi, seg, part);
@@ -2291,8 +2302,7 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
        its own workspace and never carries the shared output there, so its
        slots omit sh (and q32 unless a routed expert reads blocks of 32) */
     t->stash_slim = je_slim && atoi(je_slim) != 0 && md->hc && md->n_expert &&
-                    t->layer_plan && t->p_pl && md->n_layer >= 2 && !t->n_slot &&
-                    !t->two_pass;
+                    t->layer_plan && t->p_pl && md->n_layer >= 2 && !t->n_slot;
     t->grp_persist = t->stash_slim && t->o_grp_q256;
     if (janas_gt_stash_make(g, t, md, nbk, lmax) != 0) {
         if (getenv("JANAS_GPU_VERBOSE"))

@@ -130,7 +130,7 @@ struct push_pl { /* moe_plan.comp; offsets in bytes from b */
     uint32_t at[2], b[2];
     uint32_t pe, gt, inv, t1, t2, ind, xg, egu, eh, dout;
     uint32_t n, k, ne, nbd, nbf, ep, dm, eff, s1, s2, tiles1, tiles2;
-    uint32_t w8[2], w8on;
+    uint32_t w8[2], w8on, rg2;
 };
 struct push_w8d { /* iq4xs_w8_decode.comp */
     uint32_t at[2], wg[2], wu[2];

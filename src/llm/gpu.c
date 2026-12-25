@@ -58,6 +58,8 @@
 #include "q3k_mmid.h"      /* janas_spv_q3k_mmid */
 #include "q4k_mmid.h"      /* janas_spv_q4k_mmid */
 #include "q5k_mmid.h"      /* janas_spv_q5k_mmid */
+#include "q4k_rg.h"        /* janas_spv_q4k_rg */
+#include "q5k_rg.h"        /* janas_spv_q5k_rg */
 #include "iq4xs_mmid.h"    /* janas_spv_iq4xs_mmid */
 #include "iq4xs_wmid.h"    /* janas_spv_iq4xs_wmid */
 #include "iq4xs_w8_decode.h" /* janas_spv_iq4xs_w8_decode */
@@ -1030,6 +1032,15 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       &g->sm_id5, &g->pipe_id5, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_id5 = VK_NULL_HANDLE;
+    /* R43 phase 3: Q4_K/Q5_K experts straight from the raw rows (moe_rg) */
+    if (make_pipeline(g, janas_spv_q4k_rg, sizeof(janas_spv_q4k_rg),
+                      &g->sm_id4rg, &g->pipe_id4rg, 0, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_id4rg = VK_NULL_HANDLE;
+    if (make_pipeline(g, janas_spv_q5k_rg, sizeof(janas_spv_q5k_rg),
+                      &g->sm_id5rg, &g->pipe_id5rg, 0, NV_PER_GROUP,
+                      g->sg) != VK_SUCCESS)
+        g->pipe_id5rg = VK_NULL_HANDLE;
     /* IQ4_XS experts (iq4xs_mmid.comp): without it they use iqk_mmid's
        KIND 8 */
     if (make_pipeline(g, janas_spv_iq4xs_mmid, sizeof(janas_spv_iq4xs_mmid),
@@ -1614,6 +1625,14 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_idx4w, NULL);
         if (g->sm_idx4w)
             g->vkDestroyShaderModule(g->dev, g->sm_idx4w, NULL);
+        if (g->pipe_id4rg)
+            g->vkDestroyPipeline(g->dev, g->pipe_id4rg, NULL);
+        if (g->sm_id4rg)
+            g->vkDestroyShaderModule(g->dev, g->sm_id4rg, NULL);
+        if (g->pipe_id5rg)
+            g->vkDestroyPipeline(g->dev, g->pipe_id5rg, NULL);
+        if (g->sm_id5rg)
+            g->vkDestroyShaderModule(g->dev, g->sm_id5rg, NULL);
         if (g->sm_mm6s)
             g->vkDestroyShaderModule(g->dev, g->sm_mm6s, NULL);
         if (g->sm_mm3)

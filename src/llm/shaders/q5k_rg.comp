@@ -1,0 +1,134 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Maurizio Cammalleri */
+#version 450
+// Q5_K expert rows straight from the raw blocks (inferzero
+// decode_moe.cl moe_rg -DQT=Q5_K / RG_MIN): as q4k_rg.comp, with the
+// 176-byte Q5_K block (d,dmin; 3 scale words; 8 qh words; 32 qs words)
+// and the fifth bit from qh (bit j of each byte is group j's weight).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint NV = 8;
+layout(constant_id = 1) const uint SG = 8;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 t;
+    uint rows, nb, tiles, ngroups, q2off;
+} p;
+
+shared uvec4 sx4[16u * 20u];
+
+uvec2 addv(uvec2 a, uint o)
+{
+    uint c, lo = uaddCarry(a.x, o, c);
+    return uvec2(lo, a.y + c);
+}
+
+uint bq(uint w0, uint w1, uint w2, uint i)
+{
+    uint w = i < 4u ? w0 : i < 8u ? w1 : w2;
+    return (w >> (8u * (i & 3u))) & 0xFFu;
+}
+
+void get_sm(uint w0, uint w1, uint w2, uint ib, out uint sc, out uint mn)
+{
+    if (ib < 4u) {
+        sc = bq(w0, w1, w2, ib) & 63u;
+        mn = bq(w0, w1, w2, ib + 4u) & 63u;
+    } else {
+        uint b0 = bq(w0, w1, w2, ib + 4u);
+        uint b1 = bq(w0, w1, w2, ib - 4u);
+        uint b2 = bq(w0, w1, w2, ib);
+        sc = (b0 & 15u) | ((b1 >> 6) << 4);
+        mn = (b0 >> 4) | ((b2 >> 6) << 4);
+    }
+}
+
+void main()
+{
+    U4 T = U4(p.t);
+    uvec4 tl = T.v[p.tiles + gl_WorkGroupID.y];
+    uint e = tl.x, v0 = tl.y;
+    uvec4 t0 = T.v[3u * e], t1 = T.v[3u * e + 1u];
+    uint nv = t1.z, ys = t1.w;
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 128u + lane;
+    bool valid = row < p.rows && v0 < nv;
+    uint r = min(row, p.rows - 1u);
+    uint nr = v0 < nv ? min(16u, nv - v0) : 0u;
+    U1 W1 = U1(t0.xy);
+    F Y = F(t1.xy);
+    float res[16];
+    [[unroll]] for (uint m = 0u; m < 16u; m++)
+        res[m] = 0.0;
+
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0u; pass < npass; pass++) {
+        U4 X = U4(pass == 0u ? t0.zw : addv(t0.zw, p.q2off));
+        for (uint s = 0u; s < p.nb; s++) {
+            if (s > 0u || pass > 0u)
+                barrier();
+            [[unroll]] for (uint q = 0u; q < 3u; q++) {
+                uint idx = lane + q * 128u;
+                if (idx < 320u) {
+                    uint tk = idx / 20u, kk = idx % 20u;
+                    uint vt = min(v0 + tk, nv - 1u);
+                    sx4[idx] = X.v[(vt * p.nb + s) * 20u + kk];
+                }
+            }
+            barrier();
+            uint blkbase = (r * p.nb + s) * 44u;
+            vec2 dd = unpackHalf2x16(W1.v[blkbase]);
+            uint sw0 = W1.v[blkbase + 1u], sw1 = W1.v[blkbase + 2u],
+                 sw2 = W1.v[blkbase + 3u];
+            uint qh[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++)
+                qh[i] = W1.v[blkbase + 4u + i];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint sc, mn;
+                get_sm(sw0, sw1, sw2, j, sc, mn);
+                float ws = dd.x * float(sc), wm = dd.y * float(mn);
+                uint qbase = blkbase + 12u + (j / 2u) * 8u;
+                uint hh = j & 1u;
+                uint ww[8];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    uint raw = W1.v[qbase + i];
+                    uint f = hh == 0u ? (raw & 0x0f0f0f0fu)
+                                      : ((raw >> 4u) & 0x0f0f0f0fu);
+                    ww[i] = f | (((qh[i] >> j) & 0x01010101u) << 4);
+                }
+                [[unroll]] for (uint m = 0u; m < 16u; m++) {
+                    uint mb = m * 20u;
+                    uvec4 a0 = sx4[mb + 2u * j], a1 = sx4[mb + 2u * j + 1u];
+                    int dot = 0;
+                    dot += dotPacked4x8EXT(int(ww[0]), int(a0.x));
+                    dot += dotPacked4x8EXT(int(ww[1]), int(a0.y));
+                    dot += dotPacked4x8EXT(int(ww[2]), int(a0.z));
+                    dot += dotPacked4x8EXT(int(ww[3]), int(a0.w));
+                    dot += dotPacked4x8EXT(int(ww[4]), int(a1.x));
+                    dot += dotPacked4x8EXT(int(ww[5]), int(a1.y));
+                    dot += dotPacked4x8EXT(int(ww[6]), int(a1.z));
+                    dot += dotPacked4x8EXT(int(ww[7]), int(a1.w));
+                    float d8 = uintBitsToFloat(sx4[mb + 18u].x);
+                    uvec4 bs = sx4[mb + 16u + j / 4u];
+                    uint bw = j % 4u == 0u ? bs.x : j % 4u == 1u ? bs.y
+                              : j % 4u == 2u ? bs.z : bs.w;
+                    int sum = bitfieldExtract(int(bw), 0, 16) +
+                              bitfieldExtract(int(bw), 16, 16);
+                    res[m] += d8 * (ws * float(dot) - wm * float(sum));
+                }
+            }
+        }
+    }
+    if (valid)
+        [[unroll]] for (uint m = 0u; m < 16u; m++)
+            if (m < nr)
+                Y.v[(v0 + m) * ys + row] = res[m];
+}

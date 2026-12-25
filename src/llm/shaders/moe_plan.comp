@@ -24,7 +24,7 @@ layout(push_constant) uniform P {
     uint pe, gt, inv, t1, t2, ind, xg, egu, eh, dout; /* bytes from b */
     uint n, k, ne, nbd, nbf, ep, dm, eff, s1, s2, tiles1, tiles2;
     uvec2 w8;
-    uint w8on;
+    uint w8on, rg2;
 } p;
 
 const uint MAXE = 512u; /* experts a layer at most (gpu_token_moe.c) */
@@ -107,14 +107,21 @@ void main()
         tile2[m] = n2;
         /* a matvec's rows in its workgroups' y, a *_mmid's in x */
         bool r1 = p.w8on != 0u ? false : (p.s1 != 16u && p.s1 != 128u),
-             r2 = p.s2 != 16u && p.s2 != 64u && p.s2 != 128u;
+             r2 = p.rg2 != 0u ? false
+                : (p.s2 != 16u && p.s2 != 64u && p.s2 != 128u);
         uint x1 = (p.eff + 63u) / 64u, x2 = (p.dm + 63u) / 64u;
         IND.v[0] = r1 ? 1u : x1;
         IND.v[1] = r1 ? x1 : 1u;
         IND.v[2] = n1;
-        IND.v[4] = r2 ? 1u : x2;
-        IND.v[5] = r2 ? x2 : 1u;
-        IND.v[6] = n2;
+        if (p.rg2 != 0u) {
+            IND.v[4] = (p.dm + 127u) / 128u;
+            IND.v[5] = n2;
+            IND.v[6] = 1u;
+        } else {
+            IND.v[4] = r2 ? 1u : x2;
+            IND.v[5] = r2 ? x2 : 1u;
+            IND.v[6] = n2;
+        }
         if (p.w8on != 0u) {
             for (uint gi = 0u; gi < 4u; gi++) {
                 IND.v[8u + 4u * gi] = r1 ? 1u : x1;

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later
+﻿/* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 /*
  * gpu_token_moe.c - a mixture's layers in the whole token on the GPU
@@ -90,6 +90,32 @@ static VkPipeline by_rows(const struct janas_gpu *g,
     if (i == 6 || i == 7)
         return g->pipe_mvid[i];
     return n <= t->mvid_n && i >= 0 ? g->pipe_mvid[i] : VK_NULL_HANDLE;
+}
+
+/* R43 phase 3: Q4_K/Q5_K experts straight from the raw rows (moe_rg,
+   q4k_rg.comp/q5k_rg.comp); prompt chunks of rg_min tokens or more,
+   precise single-pass only */
+static int rg_use(const struct janas_gpu *g, const struct janas_gpu_tok *t,
+                  int ty, uint32_t n)
+{
+    if (!g || !t || t->two_pass)
+        return 0;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("JANAS_MOE_RG");
+        on = e ? atoi(e) != 0 : 0;
+    }
+    if (!on)
+        return 0;
+    if (!((ty == JANAS_Q4_K && g->pipe_id4rg) ||
+          (ty == JANAS_Q5_K && g->pipe_id5rg)))
+        return 0;
+    static int mn = -1;
+    if (mn < 0) {
+        const char *e = getenv("JANAS_MOE_RG_MIN");
+        mn = e ? atoi(e) : 320;
+    }
+    return n >= (uint32_t)mn;
 }
 
 /* R40: IQ4_XS experts in wide tiles of 128 vectors (iq4xs_wmid.comp),
@@ -233,8 +259,11 @@ void janas_gt_rec_experts(struct janas_gpu *g, struct janas_gpu_tok *t,
     g->vkCmdDispatch(g->cb, np * nbf, 1, 1);
     janas_g_compute_barrier(g);
     janas_gt_stamp(g, t, PH_ACT);
-    experts_product(g, t, bound, by_rows(g, t, dt, n),
-                    dt == JANAS_Q4_K    ? g->pipe_id4
+    int rgd = rg_use(g, t, dt, n);
+    experts_product(g, t, bound,
+                    rgd ? VK_NULL_HANDLE : by_rows(g, t, dt, n),
+                    rgd ? (dt == JANAS_Q4_K ? g->pipe_id4rg : g->pipe_id5rg)
+                    : dt == JANAS_Q4_K    ? g->pipe_id4
                     : dt == JANAS_Q6_K  ? g->pipe_id6s
                     : dt == JANAS_MXFP4 ? g->pipe_idmx
                     : dt == JANAS_Q3_K  ? g->pipe_id3
@@ -657,6 +686,9 @@ void janas_gt_rec_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     const struct janas_gpu_tok_layer *ly = &md->layers[l];
     int r1 = by_rows(g, t, ly->gate.type, n) != VK_NULL_HANDLE,
         r2 = by_rows(g, t, ly->down.type, n) != VK_NULL_HANDLE;
+    int rg2 = rg_use(g, t, ly->down.type, n);
+    if (rg2)
+        r2 = 0;
     struct push_pl pp = {.pe = (uint32_t)t->o_pe,
                          .gt = (uint32_t)t->o_gt,
                          .inv = (uint32_t)t->o_inv,
@@ -682,12 +714,15 @@ void janas_gt_rec_plan(struct janas_gpu *g, struct janas_gpu_tok *t,
                                                       n)
                                                ? 128
                                                : 16),
-                         .s2 = r2 ? MVID_NV
-                                  : (ly->down.type == JANAS_Q4_K && g->pipe_id4
-                                         ? 128
-                                         : 16),
+                         .s2 = rg2 ? 16
+                                   : r2 ? MVID_NV
+                                        : (ly->down.type == JANAS_Q4_K &&
+                                                   g->pipe_id4
+                                               ? 128
+                                               : 16),
                          .tiles1 = t->tiles1,
-                         .tiles2 = t->tiles2};
+                         .tiles2 = t->tiles2,
+                         .rg2 = (uint32_t)rg2};
     janas_g_push_addr(pp.at,
                       t->at.addr + (VkDeviceAddress)l * md->n_expert * 48);
     janas_g_push_addr(pp.b, t->buf.addr);
@@ -837,10 +872,16 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     /* vectors a tile: a matvec's workgroup's, or a *_mmid's */
     int r1 = by_rows(g, t, ly->gate.type, n) != VK_NULL_HANDLE,
         r2 = by_rows(g, t, ly->down.type, n) != VK_NULL_HANDLE;
+    int rg2 = rg_use(g, t, ly->down.type, n);
+    if (rg2)
+        r2 = 0;
     uint32_t s1 = r1 ? MVID_NV
                      : (iq4xs_wide(g, ly->gate.type, r1, n) ? 128 : 16),
-             s2 = r2 ? MVID_NV
-                     : (ly->down.type == JANAS_Q4_K && g->pipe_id4 ? 128 : 16);
+             s2 = rg2 ? 16
+                      : r2 ? MVID_NV
+                           : (ly->down.type == JANAS_Q4_K && g->pipe_id4
+                                  ? 128
+                                  : 16);
     /* the matrices' bytes; a down matrix's rows may end inside a group */
     size_t gb = (size_t)md->eff * janas_qtype_row_bytes(ly->gate.type, md->dm),
            db = (size_t)md->dm * janas_qtype_row_bytes(ly->down.type, md->eff) +
@@ -904,8 +945,14 @@ static int plan(struct janas_gpu *g, struct janas_gpu_tok *t,
     uint32_t *ind = (uint32_t *)(t->buf.map + t->o_ind);
     ind[0] = r1 ? 1 : (md->eff + 63) / 64, ind[2] = n1;
     ind[1] = r1 ? (md->eff + 63) / 64 : 1;
-    ind[4] = r2 ? 1 : (md->dm + 63) / 64, ind[6] = n2;
-    ind[5] = r2 ? (md->dm + 63) / 64 : 1;
+    if (rg2) {
+        ind[4] = (md->dm + 127) / 128;
+        ind[5] = n2;
+        ind[6] = 1;
+    } else {
+        ind[4] = r2 ? 1 : (md->dm + 63) / 64, ind[6] = n2;
+        ind[5] = r2 ? (md->dm + 63) / 64 : 1;
+    }
     /* o_gt to o_ind are one range (gpu_token.c's layout), copied by the
        next submission */
     host_side(g, t, t->o_gt, t->o_ind + 32 - t->o_gt, 1);

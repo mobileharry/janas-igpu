@@ -222,9 +222,9 @@ struct janas_gpu {
     /* a mixture's experts in one dispatch (experts_id): Q4_K, Q6_K_P,
        Q6_K, MXFP4 */
     VkShaderModule sm_id4, sm_id6, sm_id6s, sm_idmx, sm_id3, sm_id5, sm_idx4,
-        sm_idxd, sm_idxw, sm_idx4w;
+        sm_idxd, sm_idxw, sm_idx4w, sm_id4rg, sm_id5rg;
     VkPipeline pipe_id4, pipe_id6, pipe_id6s, pipe_idmx, pipe_id3, pipe_id5,
-        pipe_idx4, pipe_idxd, pipe_idxw, pipe_idx4w;
+        pipe_idx4, pipe_idxd, pipe_idxw, pipe_idx4w, pipe_id4rg, pipe_id5rg;
     /* ... and in blocks of 32 or 64 (b32_mmid.comp): IQ4_NL, Q5_0, Q2_0 */
     VkShaderModule sm_idb[4];
     VkPipeline pipe_idb[4];

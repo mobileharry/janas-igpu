@@ -47,9 +47,8 @@
 #define MAX_REGIONS 80
 #define MAX_PENDING 64
 #define MAX_XCACHE 8
-#define X_STAGE_BYTES                                                          \
-    ((size_t)16 << 20) /* a 512-token block's experts: 10.5 MB */
-#define Y_STAGE_BYTES ((size_t)16 << 20) /* tight shared GPU heap */
+#define X_STAGE_BYTES ((size_t)8 << 20)  /* tight shared GPU heap */
+#define Y_STAGE_BYTES ((size_t)8 << 20)  /* tight shared GPU heap */
 #define ROWS_PER_GROUP 64 /* local_size_x of the shader */
 #define NV_PER_GROUP 8    /* its NV */
 #define MV_NV 8           /* q4k_mv's */

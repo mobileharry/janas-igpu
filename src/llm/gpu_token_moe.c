@@ -2717,6 +2717,10 @@ int janas_gt_run_group(struct janas_gpu *g, struct janas_gpu_tok *t,
     t->o_q256b = sv_o_q256b, t->o_q32b = sv_o_q32b;
     t->o_pe = sv_o_pe, t->o_pw = sv_o_pw, t->o_shw = sv_o_shw;
     t->o_ngemb = sv_o_ngemb, t->o_rope = sv_o_rope;
+    /* the group's command buffers are recorded for this group's block
+       shapes and positions; free them so long sessions do not exhaust the
+       shared GPU heap (recording a group costs well under 0.5 s) */
+    janas_gt_free_gseg(g, t);
     return 0;
 }
 

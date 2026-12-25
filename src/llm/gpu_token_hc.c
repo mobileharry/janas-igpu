@@ -109,7 +109,7 @@ void janas_gt_rec_hc_mix(struct janas_gpu *g, struct janas_gpu_tok *t,
     static int w8two_env = -1;
     if (w8two_env < 0) {
         const char *e = getenv("JANAS_HC_W8");
-        w8two_env = e ? atoi(e) != 0 : 1;
+        w8two_env = e ? atoi(e) != 0 : 0;
     }
     int w8two = q8 && t->two_pass && t->o_hcq32b && w8two_env;
     static int shownq8;

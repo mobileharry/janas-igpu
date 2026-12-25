@@ -2961,7 +2961,11 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
             const char *me = getenv("JANAS_W8_STAGE_MB");
             if (me && atoi(me) >= 4)
                 top = (size_t)atoi(me) << 20;
-            for (size_t sz = top; sz >= 4u << 20; sz >>= 1) {
+            static const size_t mbs[] = {64, 48, 32, 24, 16, 12, 8, 4};
+            for (size_t i = 0; i < sizeof(mbs) / sizeof(mbs[0]); i++) {
+                size_t sz = mbs[i] << 20;
+                if (sz > top)
+                    continue;
                 if (janas_g_make_stage(g, &g->w8s, sz, 0) == 0)
                     break;
                 g->w8s.bytes = 0;

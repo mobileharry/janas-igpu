@@ -420,6 +420,8 @@ struct janas_llm_model {
        only this ring, not the whole n_ctx rows) */
     uint16_t *gtok_ix_ring;
     uint32_t gtok_ix_ring_rows;
+    /* R43: the indexer's Q8_0 q|k matrices (one buffer for all layers) */
+    uint8_t *gtok_ix_w;
     /* the aligned copy of its Q6_K weights for the GPU (JANAS_GPU_REPACK),
        in the GPU driver's memory, kept for a rebuild */
     uint8_t *gtok_repack;

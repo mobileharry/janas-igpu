@@ -1,45 +1,105 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
 #version 450
-// A Gated DeltaNet layer of the whole block on the GPU (gpu_token.c), its
-// first step: the causal convolution of the q|k|v channels, then SiLU, as
-// model_rec.c's conv_head does - out[t][c] = SiLU(sum over i < d of
-// w[i][c] x in(t - d + 1 + i, c)) for the a + n rows of the call: the a
-// tokens of the last call to replay (the position buffer's word 3, their
-// inputs the log's rows 0 .. a - 1), then the block's n (mixed); in(s) for
-// s < 0 is row d - 1 + s of the layer's convolution state (the half the
-// position buffer's word 1 names). A thread a channel, a workgroup row of
-// 256 channels per row; the rows past a + n (the dispatch's room for a
-// replay) do nothing.
+// R43: the Gated DeltaNet convolution, SiLU and the q / k heads' L2 norm
+// in one launch (inferzero ops.cl gdn_conv_tok), vectorized: a subgroup of
+// 8 lanes takes one 128-channel group, each lane 16 contiguous channels
+// (vec4 loads/stores); 8 subgroups a work-group. The rows are the a
+// replayed tokens (from the log) and the call's n (mixed), as before; the
+// rows of the input before them are the convolution state (the half the
+// position buffer's word 1 names).
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer R { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer R4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer W4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RP { uint v[]; };
 
 // mixed: n rows of cc; log: the layer's logged rows, cc floats each; out:
-// a + n rows of cc; w: d rows of cc; state: two halves of hs floats, this
-// layer's (d - 1) rows of cc at so in each
-layout(push_constant) uniform P { uvec2 mixed, out_, w, state, pos, log_; uint cc, d, hs, so, n; } p;
+// a + n rows of cc; w: d rows of cc (tap-major); state: two halves of hs
+// floats, this layer's (d - 1) rows of cc at so in each
+layout(push_constant) uniform P {
+    uvec2 mixed, out_, w, state, pos, log_;
+    uint cc, d, hs, so, n, nkh;
+    float eps;
+} p;
+
+float silu(float x)
+{
+    return x / (1.0 + exp(-x));
+}
 
 void main()
 {
-    uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x, t = gl_WorkGroupID.y;
-    uint a = RP(p.pos).v[3];
-    if (c >= p.cc || t >= a + p.n)
+    uint lane = gl_SubgroupInvocationID.x;
+    uint sgi = gl_SubgroupID;
+    uint hg = gl_WorkGroupID.x * gl_NumSubgroups + sgi;
+    uint t = gl_WorkGroupID.y;
+    uint ng = p.cc / 128u;
+    if (hg >= ng)
         return;
-    R M = R(p.mixed), L = R(p.log_), Wt = R(p.w), S = R(p.state);
-    uint base = RP(p.pos).v[1] * p.hs + p.so;
-    float s = 0.0;
-    for (uint i = 0; i < p.d; i++) {
+    RP PS = RP(p.pos);
+    uint a = PS.v[3];
+    if (t >= a + p.n)
+        return;
+    uint c0 = hg * 128u + lane * 16u;
+    R4 M4 = R4(p.mixed), L4 = R4(p.log_), W4w = R4(p.w), S4 = R4(p.state);
+    W4 O4 = W4(p.out_);
+    uint base = PS.v[1] * p.hs + p.so;
+    vec4 acc[4];
+    [[unroll]] for (uint m = 0u; m < 4u; m++)
+        acc[m] = vec4(0.0);
+    for (uint i = 0u; i < p.d; i++) {
         int r = int(t) - int(p.d) + 1 + int(i);
-        float x = r >= int(a) ? M.v[uint(r - int(a)) * p.cc + c]
-                  : r >= 0    ? L.v[uint(r) * p.cc + c]
-                              : S.v[base + uint(int(p.d) - 1 + r) * p.cc + c];
-        s = i == 0u ? x * Wt.v[c] : fma(x, Wt.v[i * p.cc + c], s);
+        uint roff;
+        bool from_m = r >= int(a);
+        if (from_m)
+            roff = uint(r - int(a)) * p.cc + c0;
+        else if (r >= 0)
+            roff = uint(r) * p.cc + c0;
+        else
+            roff = base + uint(int(p.d) - 1 + r) * p.cc + c0;
+        uint wo = (i * p.cc + c0) >> 2u;
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            vec4 x;
+            if (from_m)
+                x = M4.v[(roff >> 2u) + m];
+            else if (r >= 0)
+                x = L4.v[(roff >> 2u) + m];
+            else
+                x = S4.v[(roff >> 2u) + m];
+            vec4 w = W4w.v[wo + m];
+            if (i == 0u)
+                acc[m] = x * w;
+            else
+                acc[m] = vec4(fma(x.x, w.x, acc[m].x),
+                              fma(x.y, w.y, acc[m].y),
+                              fma(x.z, w.z, acc[m].z),
+                              fma(x.w, w.w, acc[m].w));
+        }
     }
-    W(p.out_).v[t * p.cc + c] = s / (1.0 + exp(-s));
+    [[unroll]] for (uint m = 0u; m < 4u; m++)
+        acc[m] = vec4(silu(acc[m].x), silu(acc[m].y), silu(acc[m].z),
+                      silu(acc[m].w));
+    if (hg < 2u * p.nkh) {
+        float ss = 0.0;
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            ss += acc[m].x * acc[m].x;
+            ss += acc[m].y * acc[m].y;
+            ss += acc[m].z * acc[m].z;
+            ss += acc[m].w * acc[m].w;
+        }
+        ss = subgroupAdd(ss);
+        float inv = 1.0 / sqrt(ss + p.eps);
+        [[unroll]] for (uint m = 0u; m < 4u; m++)
+            acc[m] *= inv;
+    }
+    uint oo = (t * p.cc + c0) >> 2u;
+    [[unroll]] for (uint m = 0u; m < 4u; m++)
+        O4.v[oo + m] = acc[m];
 }

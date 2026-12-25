@@ -336,7 +336,11 @@ static int check_hc(const struct janas_gpu *g,
             const struct janas_gpu_tok_layer *ly = &md->layers[l];
             if (ly->rec)
                 continue;
-            if (!ly->ix_q || !ly->ix_k || !ly->ix_qn || !ly->ix_kn ||
+            if (!ly->ix_qk8 || !ly->ix_q || !ly->ix_k || !ly->ix_qn ||
+                !ly->ix_kn ||
+                !janas_gt_addr_of(
+                    g, ly->ix_qk8,
+                    (size_t)(md->ix_heads + 1u) * d * md->dm / 32 * 34) ||
                 !janas_gt_addr_of(g, ly->ix_q,
                                   (size_t)md->ix_heads * d * md->dm * 2) ||
                 !janas_gt_addr_of(g, ly->ix_k, (size_t)d * md->dm * 2) ||
@@ -787,7 +791,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         t->o_hmean = 0;
         if (md->ix_heads) {
             uint32_t d = md->ix_dim, r = md->ix_ratio;
-            t->o_ixq = take(&at, nb * md->ix_heads * d * 4);
+            t->o_ixq = take(&at, nb * (md->ix_heads + 1u) * d * 4);
             t->o_ixk = take(&at, nb * d * 4);
             t->o_ixrope = take(&at, (nb + nb / r + 2) * md->n_rot * 4);
             t->o_ixsc = janas_gt_ixsc_shared(md->long_ctx, t->part_floats,

@@ -30,29 +30,50 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
 {
     VkDeviceAddress B = t->buf.addr, POS = B + t->o_pos;
     uint32_t dm = md->dm, d = md->ix_dim, nh = md->ix_heads, r = md->ix_ratio;
+    static int ix_w8 = -1;
+    if (ix_w8 < 0) {
+        const char *e = getenv("JANAS_QSA_IX_W8");
+        ix_w8 = !e || atoi(e) != 0;
+    }
+    uint32_t qs = ix_w8 ? (nh + 1u) * d : nh * d;
+    size_t qkb = (size_t)(nh + 1u) * d * dm / 32 * 34;
     VkDeviceAddress RAW = janas_gt_addr_of(g, ly->ix_raw,
                                            (size_t)(md->ix_ring ? md->ix_ring
                                                                 : md->cap) *
                                                d * 2),
                     POOL = janas_gt_addr_of(g, ly->ix_pool,
                                             (size_t)t->ix_nbs * d * 4),
-                    WQ = janas_gt_addr_of(g, ly->ix_q, (size_t)nh * d * dm * 2),
-                    WK = janas_gt_addr_of(g, ly->ix_k, (size_t)d * dm * 2),
+                    WQK = ly->ix_qk8 ? janas_gt_addr_of(g, ly->ix_qk8, qkb) : 0,
                     QN = janas_gt_addr_of(g, ly->ix_qn, (size_t)d * 4),
                     KN = janas_gt_addr_of(g, ly->ix_kn, (size_t)d * 4);
-    if (!RAW || !POOL || !WQ || !WK || !QN || !KN)
+    if (!RAW || !POOL || !QN || !KN || (ix_w8 && !WQK))
         return -1;
-    /* the queries and keys */
-    janas_gt_rec_bf16(g, bound, WQ, xb, B + t->o_ixq, nh * d, dm, nh * d, n,
-                      1.0f);
-    janas_gt_rec_bf16(g, bound, WK, xb, B + t->o_ixk, d, dm, d, n, 1.0f);
+    if (ix_w8) {
+        /* R43: the queries and keys in one Q8_0 W8 GEMM (rows q then k) */
+        struct janas_matvec_task ix = {.type = JANAS_Q8_0,
+                                       .w = ly->ix_qk8,
+                                       .rows = (nh + 1u) * d,
+                                       .cols = dm};
+        if (janas_gt_rec_product(g, t, bound, &ix, 0, B + t->o_ixq, n, qs) !=
+            0)
+            return -1;
+    } else {
+        VkDeviceAddress WQ =
+                            janas_gt_addr_of(g, ly->ix_q, (size_t)nh * d * dm * 2),
+                        WK = janas_gt_addr_of(g, ly->ix_k, (size_t)d * dm * 2);
+        if (!WQ || !WK)
+            return -1;
+        janas_gt_rec_bf16(g, bound, WQ, xb, B + t->o_ixq, nh * d, dm, nh * d,
+                          n, 1.0f);
+        janas_gt_rec_bf16(g, bound, WK, xb, B + t->o_ixk, d, dm, d, n, 1.0f);
+    }
     janas_g_compute_barrier(g);
     struct push_ixp pp = {
-        .nh = nh, .d = d, .n_rot = md->n_rot, .qs = nh * d,
+        .nh = nh, .d = d, .n_rot = md->n_rot, .qs = qs,
         .raw_mask = md->ix_ring ? md->ix_ring - 1u : 0xffffffffu,
-        .eps = md->eps};
+        .koff = ix_w8 ? nh * d : 0u, .ks = ix_w8 ? qs : d, .eps = md->eps};
     janas_g_push_addr(pp.q, B + t->o_ixq);
-    janas_g_push_addr(pp.k, B + t->o_ixk);
+    janas_g_push_addr(pp.k, B + (ix_w8 ? t->o_ixq : t->o_ixk));
     janas_g_push_addr(pp.qn, QN);
     janas_g_push_addr(pp.rope, B + t->o_ixrope);
     janas_g_push_addr(pp.raw, RAW);
@@ -77,12 +98,13 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     janas_g_compute_barrier(g);
     uint32_t keep = md->ix_top / r;
     struct push_ixs ps = {
-        .nh = nh, .d = d, .r = r, .keep = keep, .nbs = t->ix_nbs, .qs = nh * d,
+        .nh = nh, .d = d, .r = r, .keep = keep, .nbs = t->ix_nbs, .qs = qs,
         .n = n};
     janas_g_push_addr(ps.q, B + t->o_ixq);
     janas_g_push_addr(ps.pool, POOL);
     janas_g_push_addr(ps.sc, B + t->o_ixsc);
     janas_g_push_addr(ps.pos, POS);
+    (void)dm;
     if (t->p_ixs8 && nh <= 4 && nh * d <= 512 && n >= 8) {
         janas_gt_bind(g, bound, t->p_ixs8);
         janas_gt_push(g, &ps, sizeof(ps));

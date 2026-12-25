@@ -43,6 +43,10 @@ struct janas_matvec_task {
     size_t n_vec;
     size_t x_stride;
     size_t y_stride;
+    /* R43: the GPU token path passes the activations in the blocks-of-32
+       layout for a type whose generic shaders read them in blocks of 256
+       (Q5_K through the W8 dense GEMM); 0: as the type's own layout */
+    uint32_t x_in_32;
 };
 
 /*

@@ -188,7 +188,7 @@ struct push_ngc {
 /* qwen4exp's indexer (ix_*.comp, gpu_token_qsa.c) */
 struct push_ixp {
     uint32_t q[2], k[2], qn[2], rope[2], raw[2], pos[2];
-    uint32_t nh, d, n_rot, qs, raw_mask;
+    uint32_t nh, d, n_rot, qs, raw_mask, koff, ks;
     float eps;
 };
 struct push_ixl {

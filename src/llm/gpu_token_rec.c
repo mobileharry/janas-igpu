@@ -19,7 +19,7 @@ int janas_gt_att_q8_on(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("JANAS_GPU_ATT_Q8");
-        on = e && atoi(e) != 0;
+        on = e ? atoi(e) != 0 : 1;
     }
     return on;
 }

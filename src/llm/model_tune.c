@@ -349,11 +349,12 @@ void janas_m_apply_candidate(struct janas_llm_model *m, int cand, uint32_t nv)
     else if (m->own_compute)
         janas_pool_set_active(m->compute, m->tuner.cand[cand].threads);
     m->gpu_use = m->tuner.cand[cand].gpu;
-    /* a block the tuner gives the CPU alone; JANAS_GPU_TOKEN=1 with
-       JANAS_GPU_BLOCK=1 explicitly asks blocks to the GPU whole, so it wins
-       over a calibration's CPU-alone block choice */
-    const char *gt = getenv("JANAS_GPU_TOKEN"), *gb = getenv("JANAS_GPU_BLOCK");
-    int gpu_blocks_forced = gt && atoi(gt) > 0 && gb && atoi(gb) > 0;
+    /* a block the tuner gives the CPU alone; JANAS_GPU_BLOCK=1 explicitly
+       asks blocks to the GPU, so it wins over a calibration's CPU-alone
+       block choice (and JANAS_GPU_TOKEN may stay 0 so reply tokens do not
+       try a whole-token pass the MoE CPU fallback cannot use) */
+    const char *gb = getenv("JANAS_GPU_BLOCK");
+    int gpu_blocks_forced = gb && atoi(gb) > 0;
     m->prompt_cpu = !gpu_blocks_forced && m->tuner.cand[cand].alone &&
                     nv >= JANAS_GPU_FAST_N;
     if (m->gpu && nv >= JANAS_GPU_FAST_N && janas_gpu_repeatable() &&

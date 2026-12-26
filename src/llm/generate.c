@@ -16,7 +16,7 @@
 #define SPEC_Q_CAP 256 /* support of a sampled MTP proposal kept for verification */
 /* The MTP draft head is sharper than the target's top-k/top-p sampling
    distribution: the proposal q is tempered, the target p and its acceptance
-   check unchanged (R35 screening: 0.7/1.0/1.4/1.8, 1.4 best). */
+   check unchanged (screened 0.7/1.0/1.4/1.8, 1.4 best). */
 #define MTP_DRAFT_TEMP_SCALE 1.4f
 /* passes without drafting before spec_auto retries: doubles after every
    retry that still does not pay, back to the minimum when one does */

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu.c - optional integrated GPU for quantized products (see gpu.h).
  *
@@ -61,12 +63,8 @@
 #include "q3k_mmid.h"      /* janas_spv_q3k_mmid */
 #include "q4k_mmid.h"      /* janas_spv_q4k_mmid */
 #include "q5k_mmid.h"      /* janas_spv_q5k_mmid */
-#include "q4k_rg.h"        /* janas_spv_q4k_rg */
-#include "q5k_rg.h"        /* janas_spv_q5k_rg */
 #include "iq4xs_mmid.h"    /* janas_spv_iq4xs_mmid */
 #include "iq4xs_wmid.h"    /* janas_spv_iq4xs_wmid */
-#include "iq4xs_w8_decode.h" /* janas_spv_iq4xs_w8_decode */
-#include "iq4xs_w8_mmid.h" /* janas_spv_iq4xs_w8_mmid */
 #include "q6kp_mmid.h"     /* janas_spv_q6kp_mmid */
 #include "q6k_mmid.h"      /* janas_spv_q6k_mmid */
 #include "iq3s_matvec.h"   /* janas_spv_iq3s_matvec */
@@ -1035,22 +1033,13 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       &g->sm_id5, &g->pipe_id5, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_id5 = VK_NULL_HANDLE;
-    /* R43 phase 3: Q4_K/Q5_K experts straight from the raw rows (moe_rg) */
-    if (make_pipeline(g, janas_spv_q4k_rg, sizeof(janas_spv_q4k_rg),
-                      &g->sm_id4rg, &g->pipe_id4rg, 0, NV_PER_GROUP,
-                      g->sg) != VK_SUCCESS)
-        g->pipe_id4rg = VK_NULL_HANDLE;
-    if (make_pipeline(g, janas_spv_q5k_rg, sizeof(janas_spv_q5k_rg),
-                      &g->sm_id5rg, &g->pipe_id5rg, 0, NV_PER_GROUP,
-                      g->sg) != VK_SUCCESS)
-        g->pipe_id5rg = VK_NULL_HANDLE;
     /* IQ4_XS experts (iq4xs_mmid.comp): without it they use iqk_mmid's
        KIND 8 */
     if (make_pipeline(g, janas_spv_iq4xs_mmid, sizeof(janas_spv_iq4xs_mmid),
                       &g->sm_idx4, &g->pipe_idx4, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_idx4 = VK_NULL_HANDLE;
-    /* R41: W8 dense Q8_0 GEMM adapted from inferzero (gpu.c W8 q80 path) */
+    /* W8 dense Q8_0 GEMM adapted from inferzero (gpu.c W8 q80 path) */
     if (make_pipeline(g, janas_spv_w8q8_decode, sizeof(janas_spv_w8q8_decode),
                       &g->sm_w8qd, &g->pipe_w8qd, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
@@ -1059,7 +1048,7 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                                  sizeof(janas_spv_w8q8_gemm), &g->sm_w8qg,
                                  &g->pipe_w8qg, 0, 16) != 16)
         g->pipe_w8qg = VK_NULL_HANDLE;
-    /* R43: Q5_K dense W8 (layout 103: per-32 scales and mins) */
+    /* Q5_K dense W8 (layout 103: per-32 scales and mins) */
     if (make_pipeline(g, janas_spv_w5k_w8_decode,
                       sizeof(janas_spv_w5k_w8_decode), &g->sm_w5kd,
                       &g->pipe_w5kd, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
@@ -1082,20 +1071,11 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                 g->pipe_w5kg != VK_NULL_HANDLE,
                 g->pipe_w4kd != VK_NULL_HANDLE, g->sg, g->sg_control,
                 g->sg_min, g->sg_max);
-    /* R40: IQ4_XS experts in wide tiles (64 rows by 128 vectors) */
+    /* IQ4_XS experts in wide tiles (64 rows by 128 vectors) */
     if (make_pipeline(g, janas_spv_iq4xs_wmid, sizeof(janas_spv_iq4xs_wmid),
                       &g->sm_idx4w, &g->pipe_idx4w, 0, NV_PER_GROUP,
                       g->sg) != VK_SUCCESS)
         g->pipe_idx4w = VK_NULL_HANDLE;
-    /* R40: IQ4_XS experts from the W8 layout (joined MoE stage) */
-    if (make_pipeline(g, janas_spv_iq4xs_w8_decode,
-                      sizeof(janas_spv_iq4xs_w8_decode), &g->sm_idxd,
-                      &g->pipe_idxd, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
-        g->pipe_idxd = VK_NULL_HANDLE;
-    if (make_pipeline(g, janas_spv_iq4xs_w8_mmid,
-                      sizeof(janas_spv_iq4xs_w8_mmid), &g->sm_idxw,
-                      &g->pipe_idxw, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
-        g->pipe_idxw = VK_NULL_HANDLE;
     /* qwen4exp's types for the fast prompt (Q5_0 and Q2_0 tiles, iq4nl_mmq
        KIND 2 and 3) and its experts' (b32_mmid KIND 0, 2, 3: IQ4_NL, Q5_0,
        Q2_0), and NVFP4's experts (KIND 4: Inkling-2-Mini's in unsloth's
@@ -1628,19 +1608,15 @@ void janas_gpu_destroy(struct janas_gpu *g)
             if (g->sm_dv[i])
                 g->vkDestroyShaderModule(g->dev, g->sm_dv[i], NULL);
         }
-        for (int i = 0; i < 9; i++) {
-            VkPipeline pp = i == 8   ? g->pipe_idxw
-                            : i == 7 ? g->pipe_idxd
-                            : i == 6 ? g->pipe_idx4
+        for (int i = 0; i < 7; i++) {
+            VkPipeline pp = i == 6   ? g->pipe_idx4
                             : i == 5 ? g->pipe_id5
                             : i == 4 ? g->pipe_id3
                             : i == 3 ? g->pipe_idmx
                             : i == 2 ? g->pipe_id6s
                             : i      ? g->pipe_id6
                                      : g->pipe_id4;
-            VkShaderModule ss = i == 8   ? g->sm_idxw
-                                : i == 7 ? g->sm_idxd
-                                : i == 6 ? g->sm_idx4
+            VkShaderModule ss = i == 6   ? g->sm_idx4
                                 : i == 5 ? g->sm_id5
                                 : i == 4 ? g->sm_id3
                                 : i == 3 ? g->sm_idmx
@@ -1656,14 +1632,6 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_idx4w, NULL);
         if (g->sm_idx4w)
             g->vkDestroyShaderModule(g->dev, g->sm_idx4w, NULL);
-        if (g->pipe_id4rg)
-            g->vkDestroyPipeline(g->dev, g->pipe_id4rg, NULL);
-        if (g->sm_id4rg)
-            g->vkDestroyShaderModule(g->dev, g->sm_id4rg, NULL);
-        if (g->pipe_id5rg)
-            g->vkDestroyPipeline(g->dev, g->pipe_id5rg, NULL);
-        if (g->sm_id5rg)
-            g->vkDestroyShaderModule(g->dev, g->sm_id5rg, NULL);
         if (g->sm_mm6s)
             g->vkDestroyShaderModule(g->dev, g->sm_mm6s, NULL);
         if (g->sm_mm3)
@@ -2923,7 +2891,7 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
         return -1;
     VkDeviceAddress wa =
         rg->addr + (VkDeviceAddress)((const uint8_t *)t->w - rg->host);
-    /* R41: Q8_0 dense prompt GEMM in the W8 layout adapted from inferzero:
+    /* Q8_0 dense prompt GEMM in the W8 layout adapted from inferzero:
        decode the matrix into the W8 staging buffer, then the 16-lane
        subgroup DP4a tile (TP=8) on the blocks-of-32 activation layout. */
     static int w8_dense = -1;

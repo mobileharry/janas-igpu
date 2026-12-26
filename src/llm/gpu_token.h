@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu_token.h - a whole token on the GPU, with one submission: every layer's
  * norms, products, RoPE, KV cache and attention, the feed-forward and the
@@ -122,7 +124,7 @@ struct janas_gpu_tok_layer {
        (cap / ix_ratio x ix_dim), the model's: the CPU reads and writes
        them too */
     const uint16_t *ix_q, *ix_k;
-    /* R43: the indexer's q and k projections converted at load to Q8_0 and
+    /* the indexer's q and k projections converted at load to Q8_0 and
        concatenated by rows ((ix_heads + 1) * ix_dim x dm), one W8 GEMM */
     const uint8_t *ix_qk8;
     const float *ix_qn, *ix_kn;
@@ -154,7 +156,7 @@ struct janas_gpu_tok_model {
     const float *out_norm;
     struct janas_matvec_task output;
     int cpu_head; /* the output head is computed on the CPU after the pass */
-    /* R42: tokens one layer-major group may hold (buffer sized for its
+    /* tokens one layer-major group may hold (buffer sized for its
        joined workspace, gpu_token.c's join_need_tokens) */
     uint32_t group_tokens;
     /* for blocks of more than one token, where layers and output hold the
@@ -211,7 +213,7 @@ struct janas_gpu_tok_model {
        those the card's tier holds are not asked (gpu_token_moe.c) */
     void (*prefetch)(void *ctx, uint32_t layer, const uint32_t *ids,
                      uint32_t n);
-    /* R42: pin/unpin a layer's expert slots while the GPU batch runs */
+    /* pin/unpin a layer's expert slots while the GPU batch runs */
     void (*pin)(void *ctx, uint32_t layer, int on);
     /* a single token's next layer read ahead (or NULL), as the CPU's path
        does (model_ffn.c janas_m_prefetch): rank_ahead puts in ids the k

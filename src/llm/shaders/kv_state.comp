@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
-// R43: the work range for kv_block.comp, the row-major cache's copy into
+// the work range for kv_block.comp, the row-major cache's copy into
 // inferzero attn_q8's 16-key block layout. One invocation a call, before
 // kv_block: state holds [owner, covered, start block, end block]. A new
 // layer (owner changed, the scratch was its previous layer's) copies the

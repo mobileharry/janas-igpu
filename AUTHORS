@@ -7,6 +7,33 @@ Copyright (C) 2026 Maurizio Cammalleri. Janas is free software under the
 GNU General Public License, version 3 or later: see LICENSE.
 
 
+janas-igpu fork
+---------------
+
+Harry Chen (https://gitee.com/iamharry) maintains the unofficial janas-igpu
+fork for Intel integrated GPUs. See FORK.md for scope, releases and changes.
+
+inferzero attribution
+---------------------
+
+Parts of the prefill algorithms, data layouts and GPU kernel structure in this
+fork are adapted from inferzero (https://github.com/rizagp/inferzero),
+Copyright the inferzero authors, licensed under the Apache License, Version 2.0.
+The license and notice are kept in docs/inferzero/LICENSE and
+docs/inferzero/NOTICE; the adapted files are listed in docs/INFERZERO-PORT.md.
+The combined work remains distributed under GPL-3.0-or-later.
+
+Acknowledgements
+----------------
+
+This fork thanks Maurizio "camauri" Cammalleri for Janas and the
+prabanta-dev/janas project, the upstream engine, and the inferzero authors
+(https://github.com/rizagp/inferzero) for the prefill algorithms, data layouts
+and GPU kernel work adapted under Apache-2.0. Upstream copyright and license
+notices are retained; the fork is independent and has no official affiliation
+with or endorsement by either project.
+
+
 About the author
 ----------------
 

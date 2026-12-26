@@ -1,26 +1,32 @@
 # Janas
 
-> **Fork notice — `janas-igpu`.** Unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16, corrected). Maintainer: [Harry Chen](https://gitee.com/iamharry). Current release: `janas-igpu-v20261221-r29`, tag `r29-c3-13g-128k`. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) / [Gitee](https://gitee.com/iamharry/janas-igpu). Licence: GPL-3.0-or-later. See [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md); upstream README below.
+> **Fork notice – `janas-igpu`.** Unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16, corrected). Maintainer: [Harry Chen](https://gitee.com/iamharry). Current release: R48 candidate `janas-igpu-v20261226-r48`, tag `r48-r44-13g` (previous: `janas-igpu-v20261222-r35`). Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) / [Gitee](https://gitee.com/iamharry/janas-igpu). Licence: GPL-3.0-or-later; portions of the prefill algorithms, data layouts and GPU kernel structure are adapted from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors), see [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) and `docs/inferzero/`. This project is not a fork of inferzero. See [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md); upstream README below.
 
-### R29 vs upstream Janas-LLM
+### Acknowledgements
 
-Same machine: Intel Core Ultra 7 155H (6P+8E+2LP, 22 threads), Intel Arc iGPU, 32 GB shared memory, Windows 11; model Qwen4-35B-A3B `gq4km` + MTP q8.
+Thanks to Maurizio "camauri" Cammalleri for Janas and the [prabanta-dev/janas](https://github.com/prabanta-dev/janas) project, which is the upstream engine of this fork. Thanks also to the [inferzero](https://github.com/rizagp/inferzero) authors for their prefill algorithms, data layouts and GPU kernel work, which this fork adapts under Apache-2.0. The copyright and license notices of both projects are retained; this fork is maintained independently and is not affiliated with or endorsed by either project.
 
-| Metric | Upstream Janas v2026.12.16 C1 (32K) | R29 (32K) | R29 (128K) | R29 128K vs upstream |
+### R48 / R44 vs upstream Janas-LLM
+
+Same machine: Intel Core Ultra 7 155H (6P+8E+2LP, 22 threads), Intel Arc iGPU, 32 GB shared memory, Windows 11; model Qwen4-35B-A3B. R44/R48 use the H10 `UD-IQ4_XS` GGUF direct read with built-in MTP, 128K context, 13 GiB expert cache and GPU block prefill; upstream Janas v2026.12.16 reference numbers are from R22 (32K, `gq4km` JNS + MTP q8), so cross-engine rows are reference comparisons across model formats.
+
+| Metric | Upstream Janas v2026.12.16 C1 (32K) | R44 (128K) | R48 (128K) | R48 vs upstream |
 |---|---:|---:|---:|---:|
-| Context window (tokens) | 32,768 | 32,768 | **131,072** | **+300%** |
-| Prefill 8K (tok/s) | 99.1 | 218.2 | 210.0 | **+111.9%** |
-| Prefill 10K (tok/s) | 97.3 | 214.9 | 204.8 | **+110.5%** |
-| Prefill 30K (tok/s) | 82.5 | 213.4 | 212.4 | **+157.5%** |
-| 110K needle (tok/s) | — | — | **192.6 PASS** | — |
-| Decode 512 plan (tok/s) | 25.91 | 25.93 | 27.15 | +4.8% |
-| Decode 512 code (tok/s) | 31.83 | 34.20 | 34.61 | +8.7% |
-| Decode 512 prose (tok/s) | 23.96 | 23.26 | 23.55 | -1.7% |
-| Decode 512 edit (tok/s) | 34.28 | 32.81 | 31.57 | -7.9% |
-| Commit peak (GB) | 29.34 | 19.26 | 20.85 | **-28.9%** |
-| Quality S1/S5/E2E / fixed 4 prompts | 3/3 / — | 3/3 / 4/4 | 3/3 / 4/4 | — |
+| Context window (tokens) | 32,768 | **131,072** | **131,072** | **+300%** |
+| Prefill 8K (tok/s) | 99.1 | 275.6 | 287.6 | **+190.2%** |
+| 2000 needle (tok/s) | – | 242.8 | 241.2 | – |
+| 110K needle (tok/s) | – | 179.1 | 185.8 | – |
+| Decode 512 plan (tok/s) | 25.91 | 28.19 | 26.36 | +1.7% |
+| Decode 512 code (tok/s) | 31.83 | 37.87 | 37.00 | +16.2% |
+| Decode 512 prose (tok/s) | 23.96 | 25.88 | 26.11 | +9.0% |
+| Decode 512 edit (tok/s) | 34.28 | 33.95 | 29.60 | -13.7% |
+| 128K temp0 4-prompt geometric (tok/s) | – | 31.12 | 29.47 | – |
+| 6.8K depth median (tok/s) | – | 20.48 | 20.23 | – |
+| PPL | – | 4.1364 ± 0.2710 | 4.1364 ± 0.2710 | – |
+| Commit peak (GB) | 29.34 | 19.63 | 19.99 | **-31.9%** |
+| Quality S1/S5/E2E / fixed 4 prompts | 3/3 / – | 3/3 / 4/4 | 3/3 / 4/4 | – |
 
-> Local measurements on one machine: upstream C1 from R22 (2026-12-19), R29 from the R29 report (2026-12-21), 13 GiB expert cache, no `--fast` or precision reduction. Edit output lengths differ (upstream 146 tokens, R29 175 tokens). Raw conditions and other tests: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md).
+> Local measurements on one machine: upstream C1 from R22 (2026-12-19) with `gq4km` JNS + MTP q8; R44 from the R44 report (2026-12-25/26); R48 from the R48 report (2026-12-26), behavior/performance equivalent to R44. Both use 13 GiB expert cache and no `--fast` or precision reduction. Temp0 decode readings vary with MTP draft sampling; R48 fixed-four hashes match R44 historical raw 4/4 and same-day R44/R48 A/B is in the R48 report. R48 gate Commit peak 19.99 GB includes the 110K needle run; after the 2000-token gate it is 19.62 GB against R44 19.61 GB. R48 validation results are filled in [BENCHMARKS.md](BENCHMARKS.md) and `rounds/REPORT-20261226-R48.md`; raw conditions and other tests: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md).
 
 [![Platform: Linux and Windows on x86-64 and ARM64 | macOS on Apple Silicon](https://img.shields.io/badge/platform-Linux%20%26%20Windows%20x86--64%2FARM64%20%7C%20macOS%20Apple%20Silicon-lightgrey.svg)]() [![LinkedIn](https://img.shields.io/badge/LinkedIn-Maurizio%20Cammalleri-0077B5?logo=linkedin)](https://www.linkedin.com/in/maurizio-cammalleri-80a89a11/) [![Substack](https://img.shields.io/badge/Substack-Maurizio%20Cammalleri-FF6719?logo=substack)](https://cammalleri.substack.com/)
 

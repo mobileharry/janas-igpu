@@ -4,11 +4,38 @@
 
 `janas-igpu` is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. It is maintained by [Harry Chen](https://gitee.com/iamharry) and targets Intel integrated GPUs, principally the Intel Core Ultra 7 155H with Arc Graphics (Meteor Lake, 32 GB shared memory) running Qwen4-35B-A3B (`qwen4exp`).
 
+Parts of the prefill algorithms, data layouts and GPU kernel structure are adapted from [inferzero](https://github.com/rizagp/inferzero) (Apache-2.0, Copyright the inferzero authors). This is not a fork of inferzero; the upstream Janas code remains GPL-3.0-or-later and the combined work stays GPL-3.0-or-later. See [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md); the upstream inferzero license and notice are kept in `docs/inferzero/`.
+
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Fork repositories: <https://github.com/mobileharry/janas-igpu> and <https://gitee.com/iamharry/janas-igpu>
-- Current milestone: tag `r35-c3-13g-128k` on branch `feat/qwen4exp-chunk-prefill` (previous: `r29-c3-13g-128k` at `3e813fa`, `r27-c3-13g-128k` at `161e5d3`, `r26-c3-13g` at `82c940f`)
+- Current milestone: R48 candidate on branch `feat/r48-milestone-cleanup`, local tag candidate `r48-r44-13g` (pending user confirmation; previous: `r35-c3-13g-128k` at `cb8d51e`, `r29-c3-13g-128k` at `3e813fa`, `r27-c3-13g-128k` at `161e5d3`, `r26-c3-13g` at `82c940f`)
 - Benchmark summary: [BENCHMARKS.md](BENCHMARKS.md)
 - Status: experimental. This fork does not replace the upstream defaults or production configuration; model files and compiled binaries are not included.
+
+## Acknowledgements
+
+This fork thanks Maurizio "camauri" Cammalleri for Janas and the [prabanta-dev/janas](https://github.com/prabanta-dev/janas) project, the upstream engine. It also thanks the [inferzero](https://github.com/rizagp/inferzero) authors for the prefill algorithms, data layouts and GPU kernel structure adapted here under Apache-2.0. Upstream copyright and license notices are retained in all adapted files, and the inferzero LICENSE and NOTICE are kept in `docs/inferzero/`. This is an independent fork and is not affiliated with or endorsed by either upstream project.
+
+## R48 milestone (R44-equivalent cleanup release)
+
+R48 keeps the accepted R44 behavior and performance as the final milestone baseline. It first checked the newest inferzero changes, then removed unused experimental paths, aligned style and completed license attribution, documentation and full regression.
+
+- Official practice check: inferzero `moe_rg` is not an option of Janas (`JANAS_MOE_RG` is not registered and has no effect on the R44 binary); other newest inferzero items target B-series/Alchemist, GPU decode, repeated-prefix checkpoints or change output distribution, and none has a 155H/Xe-LPG >3% bit-identical gate. R48 therefore keeps R44 behavior unchanged.
+- Cleanup: removed the unused two-pass precise branch, `hc_w8`, `moe_rg`, expert W8 opt-in path and four dead shaders (`q4k_rg.comp`, `q5k_rg.comp`, `iq4xs_w8_decode.comp`, `iq4xs_w8_mmid.comp`); removed old round-tag comments and dead fields while preserving the R44 GPU block prefill, W8 dense and joined-MoE paths.
+- Documentation and attribution: README/FORK/INFERZERO-PORT/BENCHMARKS updated, AUTHORS gained the fork and inferzero attribution, and every active inferzero-adapted file has both its GPL SPDX header and the Apache-2.0 port attribution. README/FORK/AUTHORS/INFERZERO-PORT also carry the requested community acknowledgements for both upstreams.
+- Three-engine comparison: see `rounds/REPORT-20261226-R48.md` for the same-machine table with Janas official `2026-12-16 / e4dd00d`, inferzero official `2026.12.25.01 / c4276a48` and R48, including CPU usage and memory (startup Commit, gate Commit peak, Available low) rows. Note that inferzero's log reports `moe_rg` spilling 192 bytes per thread on this 155H Windows driver; a faithful whole-tile port remains a separate follow-up, not part of this milestone.
+- Validation and benchmark results: see [BENCHMARKS.md](BENCHMARKS.md) and `rounds/REPORT-20261226-R48.md` in the working repository; the R44 launch profile remains `JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1` with the H10 UD-IQ4_XS GGUF, 128K context and 13 GiB cache. R48 measured 8K prefill 287.6 tok/s, 2000/110K needle 241.2/185.8 tok/s PASS, 128K temp0 plan/code/prose/edit 26.36/37.00/26.11/29.60 tok/s (geometric 29.47), 6.8K depth median 20.23 tok/s, PPL 4.1364 ± 0.2710, quality 3/3, numerics 4/4, long-numerics 536, fixed-four hashes 4/4 identical to R44, startup/gate Commit peak 18.09/19.99 GB and decode CPU 61.85%.
+
+## R44 milestone (accepted R44 baseline)
+
+R44 is the performance and numerical baseline kept by R48: H10 `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` GGUF direct read with built-in MTP, 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. `JANAS_GPU_TOKEN=0` plus `JANAS_GPU_BLOCK=1` avoids the per-token whole-token retry on shared memory while keeping GPU block prefill.
+
+Measured on the test machine (2026-12-25/26, R44 report):
+
+- 128K temp0 decode plan/code/prose/edit: 28.19 / 37.87 / 25.88 / 33.95 tok/s; four-item geometric mean 31.12 tok/s.
+- 8K prefill 275.6 tok/s; 2000 needle 242.8 tok/s PASS; 110K needle 179.1 tok/s PASS.
+- Quality 3/3, numerics 4/4, long-numerics 536, fixed four prompts 4/4 identical; PPL 4.1364 ± 0.2710.
+- Gate Commit peak 19.63 GB, Available low 4.03 GB, decode CPU average 62.5%.
 
 ## R35 milestone
 
@@ -92,7 +119,7 @@ The 128K profile needs about 4 GB free physical memory headroom on a 32 GB share
 
 ## Changes relative to upstream `e4dd00d`
 
-The fork branch contains the following changes on top of upstream, ending at the R27 milestone commit:
+The fork branch contains the following changes on top of upstream, ending at the R48 milestone candidate:
 
 - GPU whole-token support for qwen4exp stream-mix weights in mixed BF16 and Q8_0 formats.
 - Env-gated f32 precise stream-mix activations and two-pass Q8_K activation quantization for precise HC mixes and routed/shared experts.
@@ -104,6 +131,11 @@ The fork branch contains the following changes on top of upstream, ending at the
 - R28: on-demand commit of 128K host buffers (`seq0.ix_raw`, attention partials), startup Commit 19.86 -> 19.04 GB.
 - R29: single-block GPU tail prefill after a full 2048-token GPU group (`pos0 >= group_max`), 2412-token Web prompt 26.84 -> 22.33 s; short prompts keep the CPU path.
 - R35: opt-in (`JANAS_MTP_SAMPLED=1`) sampled MTP draft proposal with tempered q and exact speculative accept/residual verification, planner calibration isolated for sampled sessions; default off keeps upstream-like R29 behavior.
+- R40/R41: inferzero-derived QSA score/select, HC upmix, IQ4_XS wide expert tiles, Q6_K HC up GGUF conversion and W8 dense Q8_0/Q5_K/Q4_K GEMM paths.
+- R42: whole-group GPU chunk prefill, joined MoE workspace, expert read overlap and parallel MoE plan.
+- R43: inferzero-derived `attn_q8` prompt attention, fused `gdn_conv`, Q5_K W8 dense GEMM, QSA Q8_0 concatenated Q|K load, HC normalization/upmix improvements and default single-pass precise path; failed opt-in experiments were reverted before R44.
+- R44: `JANAS_GPU_BLOCK=1` alone overrides calibrated CPU-alone prompt blocks while keeping `JANAS_GPU_TOKEN=0`; H10 UD-IQ4_XS GGUF baseline accepted.
+- R48: removed unused two-pass precise, `hc_w8`, `moe_rg`, expert W8 branches and four dead shaders; cleaned round-tag comments and fields; completed inferzero attribution and R48/R44 documentation. Behavior, precision and performance remain equivalent to R44.
 
 ## Build and run
 

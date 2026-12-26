@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // The fast prompt for IQ4_XS: the tiling of q4k_mmq.comp, as q3k_mmq.comp.
 // A group of 32 weights has one 6-bit scale (less 32); a weight is a nibble

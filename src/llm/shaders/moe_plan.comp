@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // A mixture's plan on the GPU (gpu_token_moe.c), when the card's tier
 // holds every expert: what plan() writes on the CPU between two
@@ -23,17 +25,14 @@ layout(push_constant) uniform P {
     uvec2 at, b;
     uint pe, gt, inv, t1, t2, ind, xg, egu, eh, dout; /* bytes from b */
     uint n, k, ne, nbd, nbf, ep, dm, eff, s1, s2, tiles1, tiles2;
-    uvec2 w8;
-    uint w8on, rg2;
 } p;
 
 const uint MAXE = 512u; /* experts a layer at most (gpu_token_moe.c) */
-const uint TGRP = 2240u, T2GRP = 1120u;
 /* the experts' first rows (cnt[e], rows up to cnt[e + 1]), the experts
    chosen in order, the next row of each, the first tile of each chosen */
 shared uint cnt[MAXE + 1u], ids[MAXE], fill[MAXE], tile1[MAXE + 1u],
     tile2[MAXE + 1u];
-shared uint nd, g1[4], g2[4];
+shared uint nd;
 
 /* a + o, 64 bits as two words */
 uvec2 add(uvec2 a, uint o)
@@ -73,10 +72,8 @@ void main()
     U4 AT = U4(p.at);
     for (uint e = lane; e <= p.ne; e += 256u)
         cnt[e] = 0u;
-    if (lane < 4u)
-        g1[lane] = g2[lane] = 0u;
     barrier();
-    /* R42: the pair counts in parallel (the old single-lane loop over np
+    /* the pair counts in parallel (the old single-lane loop over np
        pairs was ~20 ms a layer at 4,096 tokens) */
     for (uint q = lane; q < np; q += 256u)
         atomicAdd(cnt[min(PE.v[q], p.ne - 1u) + 1u], 1u);
@@ -87,14 +84,8 @@ void main()
         for (uint e = 0u; e < p.ne; e++) {
             uint c = cnt[e + 1u];
             if (c != 0u) {
-                if (p.w8on != 0u) {
-                    uint gi = e >> 6;
-                    tile1[m] = g1[gi];
-                    g1[gi] += 2u * ((c + p.s1 - 1u) / p.s1);
-                } else {
-                    tile1[m] = n1;
-                    n1 += 2u * ((c + p.s1 - 1u) / p.s1);
-                }
+                tile1[m] = n1;
+                n1 += 2u * ((c + p.s1 - 1u) / p.s1);
                 tile2[m] = n2;
                 n2 += (c + p.s2 - 1u) / p.s2;
                 ids[m++] = e;
@@ -106,29 +97,15 @@ void main()
         tile1[m] = n1;
         tile2[m] = n2;
         /* a matvec's rows in its workgroups' y, a *_mmid's in x */
-        bool r1 = p.w8on != 0u ? false : (p.s1 != 16u && p.s1 != 128u),
-             r2 = p.rg2 != 0u ? false
-                : (p.s2 != 16u && p.s2 != 64u && p.s2 != 128u);
+        bool r1 = p.s1 != 16u && p.s1 != 128u,
+             r2 = p.s2 != 16u && p.s2 != 64u && p.s2 != 128u;
         uint x1 = (p.eff + 63u) / 64u, x2 = (p.dm + 63u) / 64u;
         IND.v[0] = r1 ? 1u : x1;
         IND.v[1] = r1 ? x1 : 1u;
         IND.v[2] = n1;
-        if (p.rg2 != 0u) {
-            IND.v[4] = (p.dm + 127u) / 128u;
-            IND.v[5] = n2;
-            IND.v[6] = 1u;
-        } else {
-            IND.v[4] = r2 ? 1u : x2;
-            IND.v[5] = r2 ? x2 : 1u;
-            IND.v[6] = n2;
-        }
-        if (p.w8on != 0u) {
-            for (uint gi = 0u; gi < 4u; gi++) {
-                IND.v[8u + 4u * gi] = r1 ? 1u : x1;
-                IND.v[8u + 4u * gi + 1u] = r1 ? x1 : 1u;
-                IND.v[8u + 4u * gi + 2u] = g1[gi];
-            }
-        }
+        IND.v[4] = r2 ? 1u : x2;
+        IND.v[5] = r2 ? x2 : 1u;
+        IND.v[6] = n2;
     }
     barrier();
     for (uint q = lane; q < np; q += 256u) {
@@ -143,20 +120,13 @@ void main()
         uvec4 w0 = AT.v[3u * e], w1 = AT.v[3u * e + 1u], w2 = AT.v[3u * e + 2u];
         uvec2 x = add(p.b, p.xg + a * p.nbd * 320u), z = uvec2(0u);
         uvec2 wg = w0.xy, wu = w0.zw;
-        if (p.w8on != 0u) {
-            uint wb = p.eff * p.dm, sb = p.eff * p.nbd * 40u;
-            uint ch = wb + sb, le = e & 63u;
-            wg = add(p.w8, le * ch);
-            wu = add(p.w8, (64u + le) * ch);
-        }
         ENTRY(T1, 12u * (2u * i), wg, x, add(p.b, p.egu + a * p.ep * 4u),
               nv, p.ep, z, z)
         ENTRY(T1, 12u * (2u * i + 1u), wu, x,
               add(p.b, p.egu + (np + a) * p.ep * 4u), nv, p.ep, z, z)
         ENTRY(T2, 12u * i, w1.xy, add(p.b, p.eh + a * p.nbf * 320u),
               add(p.b, p.dout + a * p.dm * 4u), nv, p.dm, w1.zw, w2.xy)
-        uint gi = e >> 6;
-        uint t1b = p.tiles1 + (p.w8on != 0u ? gi * TGRP : 0u);
+        uint t1b = p.tiles1;
         uint t2b = p.tiles2;
         uint u = 4u * (t1b + tile1[i]);
         for (uint v = 0u; v < nv; v += p.s1, u += 8u) {

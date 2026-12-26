@@ -1,5 +1,7 @@
 ﻿/* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * model_gpu.c - the model's side of the whole token on the GPU
  * (gpu_token.h): which models it takes, their layers described for it, the
@@ -1083,7 +1085,7 @@ static int hd_for_gpu(struct janas_llm_model *m, struct janas_gpu_tok_model *md,
     return 0;
 }
 
-/* R43: the indexer's BF16 q and k projections loaded once as Q8_0 (rows of
+/* the indexer's BF16 q and k projections loaded once as Q8_0 (rows of
    the former followed by the latter), so the whole token blocks do one W8
    GEMM for both (inferzero load_q8_concat + qsa_ix). */
 static int ix_build(struct janas_llm_model *m, char *err, size_t len)

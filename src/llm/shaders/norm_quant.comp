@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // A vector of d floats on its way into the products: x + add (the
 // residual, if add is set; times os if os is not 0: Gemma 4's output
@@ -33,7 +35,7 @@ layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
 
-layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uvec2 q256b, q32b; uvec2 gate; uint d; float eps, os, ps; uint det, gs; } p;
+layout(push_constant) uniform P { uvec2 x, add, w, xo, q256, q32, xn; uvec2 gate; uint d; float eps, os, ps; uint det, gs; } p;
 
 /* The workgroup's sum: each subgroup's in one operation, then the
    subgroups' in a fixed order. */
@@ -200,7 +202,7 @@ void main()
         v = vs * Wt.v[e];
     }
     if (set(p.gate)) {
-        /* R43: attention output gated as attn_merge.comp does, then the
+        /* attention output gated as attn_merge.comp does, then the
            same Q8_K quantization (inferzero attn_gate_quant's epilogue) */
         float gv = F(p.gate).v[j * p.gs + e];
         v *= 1.0 / (1.0 + exp(-gv));
@@ -264,61 +266,4 @@ void main()
     }
     if (t == 0u && set(p.q256))
         Q.v[base + 72u] = floatBitsToUint(dd);
-    /* the residual pass: what the rounding of the first pass lost, again */
-    barrier();
-    if (set(p.q256b)) {
-        U Q2 = U(p.q256b);
-        float r = v - float(qa) * dd;
-        float rm = subgroupClusteredMax(abs(r), 8u);
-        if (t % 8u == 0u)
-            m8[t / 8u] = rm;
-        barrier();
-        float rm256 = 0.0;
-        for (uint k = 0; k < 32u; k++)
-            rm256 = max(rm256, m8[k]);
-        precise float dd2 = q_scale(rm256);
-        float id2 = q_inv(dd2);
-        int qa2 = q8(r, id2);
-        uint wa2 = subgroupClusteredOr((uint(qa2) & 0xffu) << (8u * (t % 4u)), 4u);
-        if (t % 4u == 0u)
-            Q2.v[base + t / 4u] = wa2;
-        int ca2 = subgroupClusteredAdd(qa2, 8u);
-        if (t % 8u == 0u)
-            s8a[t / 8u] = ca2;
-        barrier();
-        if (t < 8u) {
-            int sa0 = s8a[4u * t] + s8a[4u * t + 1u], sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
-            Q2.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
-        }
-        if (t == 0u)
-            Q2.v[base + 72u] = floatBitsToUint(dd2);
-        barrier();
-    }
-    if (set(p.q32b)) {
-        U Q322 = U(p.q32b);
-        float r = v - float(qb) * d32;
-        float rm = subgroupClusteredMax(abs(r), 8u);
-        if (t % 8u == 0u)
-            m8[t / 8u] = rm;
-        barrier();
-        uint l2 = t / 32u;
-        float m32b = max(max(m8[4u * l2], m8[4u * l2 + 1u]), max(m8[4u * l2 + 2u], m8[4u * l2 + 3u]));
-        precise float d32b = q_scale(m32b);
-        float idb = q_inv(d32b);
-        int qb2 = q8(r, idb);
-        uint wb2 = subgroupClusteredOr((uint(qb2) & 0xffu) << (8u * (t % 4u)), 4u);
-        if (t % 4u == 0u)
-            Q322.v[base + t / 4u] = wb2;
-        int cb2 = subgroupClusteredAdd(qb2, 8u);
-        if (t % 8u == 0u)
-            s8b[t / 8u] = cb2;
-        barrier();
-        if (t < 8u) {
-            int sb0 = s8b[4u * t] + s8b[4u * t + 1u], sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
-            Q322.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
-            precise float dt2 = q_scale(
-                max(max(m8[4u * t], m8[4u * t + 1u]), max(m8[4u * t + 2u], m8[4u * t + 3u])));
-            Q322.v[base + 72u + t] = floatBitsToUint(dt2);
-        }
-    }
 }

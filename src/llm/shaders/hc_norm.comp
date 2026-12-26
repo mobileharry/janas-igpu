@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // qwen4exp's mix, its first step (model_hc.c norm_worker): each of a
 // token's hc streams of d floats normalized by its RMS and its own weights
@@ -27,7 +29,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U 
 
 // res, xn, xb: n rows of hc x d floats; q32: quantized blocks of 32 (0: none);
 // noxn: xn not stored, its 1 / rms into rinv (hc_upmix reads the streams)
-layout(push_constant) uniform P { uvec2 res, w, xn, xb, q32, q32b, out_, inj_, rinv; uint d, hc; float eps; uint add, noxn; } p;
+layout(push_constant) uniform P { uvec2 res, w, xn, xb, q32, out_, inj_, rinv; uint d, hc; float eps; uint add, noxn; } p;
 
 shared float sg_part[64];
 shared float m8[256];
@@ -73,7 +75,7 @@ void main()
     bool hasxb = p.xb.x != 0u || p.xb.y != 0u;
     bool add = p.add != 0u;
     F O = F(p.out_), I = F(p.inj_);
-    /* R43: one workgroup a token, all HC streams in turn (inferzero
+    /* one workgroup a token, all HC streams in turn (inferzero
        hc_norm_quant's work-group shape; one dispatch for every stream).
        HN_VEC: the qwen4exp shape (d 2048, no bf16 copy) keeps the sums
        scalar in stream order (same bits as before), then normalizes and
@@ -176,43 +178,6 @@ void main()
                     Q32.v[qbase + 64u + blk] =
                         (uint(sum) & 0xffffu) | (uint(psum) << 16);
                     Q32.v[qbase + 72u + blk] = floatBitsToUint(d32);
-                }
-                if (set2(p.q32b)) {
-                    U Q32B = U(p.q32b);
-                    float amr = 0.0;
-                    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-                        float r = qv[i] - float(qi[i]) * d32;
-                        amr = max(amr, abs(r));
-                    }
-                    amr = max(amr, subgroupShuffleXor(amr, 1u));
-                    precise float dr = amr * 0.007874015718698502;
-                    float idr = dr <= 0.0 ? 0.0 : recip_det(dr);
-                    int qr[16];
-                    int sumr = 0;
-                    [[unroll]] for (uint i = 0u; i < 16u; i++) {
-                        float r = qv[i] - float(qi[i]) * d32;
-                        precise float qf = roundEven(r * idr);
-                        qr[i] = int(clamp(qf, -127.0, 127.0));
-                        sumr += qr[i];
-                    }
-                    [[unroll]] for (uint m = 0u; m < 4u; m++) {
-                        uint w = (uint(qr[4u * m]) & 0xffu) |
-                                 ((uint(qr[4u * m + 1u]) & 0xffu) << 8) |
-                                 ((uint(qr[4u * m + 2u]) & 0xffu) << 16) |
-                                 ((uint(qr[4u * m + 3u]) & 0xffu) << 24);
-                        uint vbase = j * p.hc + c;
-                        uint qbase = (vbase * nb + off / 256u) * 80u;
-                        Q32B.v[qbase + (off % 256u) / 4u + m] = w;
-                    }
-                    if ((t & 1u) == 0u) {
-                        int pr = subgroupShuffleXor(sumr, 1u);
-                        uint vbase = j * p.hc + c;
-                        uint qbase = (vbase * nb + off / 256u) * 80u;
-                        uint blk = (off % 256u) / 32u;
-                        Q32B.v[qbase + 64u + blk] =
-                            (uint(sumr) & 0xffffu) | (uint(pr) << 16);
-                        Q32B.v[qbase + 72u + blk] = floatBitsToUint(dr);
-                    }
                 }
             }
         }

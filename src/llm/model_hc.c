@@ -1084,7 +1084,7 @@ int janas_m_hc_ng_begin(struct janas_llm_model *m, const int32_t *tokens,
     return ng_begin(m, m->cur, tokens, 0, n, pos0);
 }
 
-/* R43 PLE read_ahead: the rows the next block's tokens will read, by the
+/* PLE read_ahead: the rows the next block's tokens will read, by the
    same hash as ng_rows, from tokens[pos0 .. pos0 + n) (the block on the
    ring before pos0 for the context that reaches before it) */
 static int32_t ng_tok_ex(const struct janas_llm_model *m,

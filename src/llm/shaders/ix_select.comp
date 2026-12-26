@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // qwen4exp's indexer, last step (model_qsa.c choose and janas_m_qsa): the
 // positions token j of a block (workgroup y) at p = pos + j attends to,
@@ -53,7 +55,7 @@ void main()
     uint pp = RU(p.pos).v[0] + j, blocks = (pp + 1u) / p.r;
     W L = W(p.list), MK = W(p.mask);
     uint lo = j * p.ls, mo = j * p.mw;
-    /* R43: the block mask attn_q8 reads (bit b = block b of r keys);
+    /* the block mask attn_q8 reads (bit b = block b of r keys);
        the words of this token's blocks cleared first, then the selected
        blocks set (the tail block is always kept by the reader) */
     uint mnw = (blocks + 31u) / 32u;

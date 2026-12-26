@@ -420,7 +420,7 @@ struct janas_llm_model {
        only this ring, not the whole n_ctx rows) */
     uint16_t *gtok_ix_ring;
     uint32_t gtok_ix_ring_rows;
-    /* R43: the indexer's Q8_0 q|k matrices (one buffer for all layers) */
+    /* the indexer's Q8_0 q|k matrices (one buffer for all layers) */
     uint8_t *gtok_ix_w;
     /* the aligned copy of its Q6_K weights for the GPU (JANAS_GPU_REPACK),
        in the GPU driver's memory, kept for a rebuild */
@@ -679,7 +679,7 @@ struct janas_llm_model {
     const struct janas_jns_tensor *ng_tab;
     float *ng_emb, *ng_kq, *ng_val, *ng_gv;
     uint8_t *ng_raw;
-    /* R43 PLE read_ahead: the next block's table rows read in the page
+    /* PLE read_ahead: the next block's table rows read in the page
        cache on a thread while the GPU runs the current one */
     pthread_t ple_ahead_thr;
     int ple_ahead_busy;

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
-// R43: the Gated DeltaNet convolution, SiLU and the q / k heads' L2 norm
+// the Gated DeltaNet convolution, SiLU and the q / k heads' L2 norm
 // in one launch (inferzero ops.cl gdn_conv_tok), vectorized: a subgroup of
 // 8 lanes takes one 128-channel group, each lane 16 contiguous channels
 // (vec4 loads/stores); 8 subgroups a work-group. The rows are the a

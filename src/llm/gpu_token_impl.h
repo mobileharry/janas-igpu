@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu_token_impl.h - the insides of the whole token on the GPU (private to
  * gpu_token.c, gpu_token_rec.c and gpu_token_moe.c): the shaders' push
@@ -20,7 +22,7 @@
 /* The push constants of each shader, laid out as its GLSL block. */
 struct push_nq {
     uint32_t x[2], add[2], w[2], xo[2], q256[2], q32[2], xn[2];
-    uint32_t q256b[2], q32b[2], gate[2];
+    uint32_t gate[2];
     uint32_t d;
     float eps;
     float os; /* x + add times os (0: as it is), Gemma 4's output scale */
@@ -63,7 +65,6 @@ struct push_am {
     uint32_t list[2];    /* as push_at's */
     uint32_t ls, window; /* window: as push_at's, the runs before it left */
     uint32_t xf[2];      /* the outputs as floats too, if set */
-    uint32_t q256b[2], q32b[2]; /* two-pass residual layouts, if set */
 };
 /* the Gated DeltaNet shaders (gdn_*.comp) */
 struct push_gconv {
@@ -100,7 +101,6 @@ struct push_ggate {
     float eps;
     uint32_t sig;   /* sigmoid(z) in place of SiLU(z) (qwen4exp) */
     uint32_t xf[2]; /* the outputs as floats too, if set */
-    uint32_t q256b[2], q32b[2]; /* two-pass residual layouts, if set */
 };
 struct push_hd { /* hd_rot.comp */
     uint32_t x[2], y[2], sg[2];
@@ -130,11 +130,6 @@ struct push_pl { /* moe_plan.comp; offsets in bytes from b */
     uint32_t at[2], b[2];
     uint32_t pe, gt, inv, t1, t2, ind, xg, egu, eh, dout;
     uint32_t n, k, ne, nbd, nbf, ep, dm, eff, s1, s2, tiles1, tiles2;
-    uint32_t w8[2], w8on, rg2;
-};
-struct push_w8d { /* iq4xs_w8_decode.comp */
-    uint32_t at[2], wg[2], wu[2];
-    uint32_t e0, rows, cols;
 };
 struct push_id {
     uint32_t t[2];
@@ -148,15 +143,14 @@ struct push_sm {
 };
 /* qwen4exp's mixes and n-gram embeddings (hc_*.comp, ng_*.comp) */
 struct push_hn {
-    uint32_t res[2], w[2], xn[2], xb[2], q32[2], q32b[2], out[2], inj[2],
-        rinv[2];
+    uint32_t res[2], w[2], xn[2], xb[2], q32[2], out[2], inj[2], rinv[2];
     uint32_t d, hc;
     float eps;
     uint32_t add, noxn;
 };
 struct push_hup {
     uint32_t w[2], x[2], res[2], rinv[2], xn[2], nw[2], out[2];
-    uint32_t n, dm, hc, mode, q2off;
+    uint32_t n, dm, hc, mode;
 };
 struct push_ha {
     uint32_t x[2], xb[2];
@@ -204,14 +198,14 @@ struct push_ixc {
     uint32_t sc[2], list[2], pos[2], mask[2];
     uint32_t r, keep, nbs, ls, mw;
 };
-/* R43: the prompt attention of a block in 16-key tiles (attn_q8.comp,
+/* the prompt attention of a block in 16-key tiles (attn_q8.comp,
    inferzero's attn_q8 for HPG 8, hd 256, TPW 16, NSP 2) */
 struct push_aq {
     uint32_t q[2], kc[2], vc[2], ks[2], vs[2], out_[2], mask[2], pos[2];
     uint32_t n_head, n_kv, hd, cap, qs, qmw, qr, window, n;
     float scale;
 };
-/* R43: the row-major cache's copy into attn_q8's 16-key block layout
+/* the row-major cache's copy into attn_q8's 16-key block layout
    (kv_state.comp: the range; kv_block.comp: the transposition) */
 struct push_kvs {
     uint32_t state[2], pos[2];
@@ -277,7 +271,6 @@ struct push_pa { /* ple_act.comp */
 };
 struct push_ac {
     uint32_t g[2], u[2], x[2];
-    uint32_t x2[2]; /* the residual pass's layout, if set */
     uint32_t blocks, gelu; /* as push_sm's */
 };
 _Static_assert(sizeof(struct push_qk) <= JANAS_G_PUSH_BYTES, "push size");
@@ -348,27 +341,23 @@ struct janas_gpu_tok {
     int prof;              /* timestamps in the commands being recorded */
     int moe_joined;        /* experts of each layer across the group's blocks */
     int join_rec;          /* recording a joined group's segments */
-    int w8_on;             /* joined stage's plan/experts on the W8 layout */
-    int w8_owner;          /* R42: this block's mixer CB is slot 0 owner */
-    int w8_group;          /* R43: layer-major group W8 dense decode reuse */
-    /* R42: expert-plan prefetch masks: the current prompt's union across
+    int w8_owner;          /* this block's mixer CB is slot 0 owner */
+    int w8_group;          /* layer-major group W8 dense decode reuse */
+    /* expert-plan prefetch masks: the current prompt's union across
        groups, the previous prompt's union for a new prompt's first group */
     uint8_t *lp_cur, *lp_prev_prompt;
     const uint8_t *lp_pf;  /* the mask a group's prefetch_ahead reads */
-    int stash_slim;        /* R42: joined stash omits the unused o_sh */
-    /* R42: the joined group keeps its blocks' q256/q32/router-choice/
+    int stash_slim;        /* joined stash omits the unused o_sh */
+    /* the joined group keeps its blocks' q256/q32/router-choice/
        shared-weight fields in a contiguous group area at the end of buf,
        so join_layer reads them in place and stash never copies them */
     int grp_persist;
-    uint32_t grp_tokens;   /* R42: current group's total tokens */
-    size_t o_grp_q256, o_grp_q32, o_grp_q256b, o_grp_q32b, o_grp_pe, o_grp_pw,
-        o_grp_shw, o_grp_yd;
+    uint32_t grp_tokens;   /* current group's total tokens */
+    size_t o_grp_q256, o_grp_q32, o_grp_pe, o_grp_pw, o_grp_shw, o_grp_yd;
     size_t o_grp_res, o_grp_ngemb, o_grp_rope;
     size_t o_tok_q256, o_tok_q32; /* single-block q scratch for d_inner */
-    size_t o_tok_q256b, o_tok_q32b; /* two-pass residual scratch */
     size_t grp_qstride, grp_pstride, grp_ystride, grp_rstride, grp_ngstride,
         grp_ropestride;
-    uint64_t w8_base, w8_at;
     VkQueryPool qp;        /* timestamps, if profiling */
     uint32_t n_ts;         /* written this token */
     uint8_t ph_of[MAX_TS]; /* the phase each timestamp closes */
@@ -403,16 +392,15 @@ struct janas_gpu_tok {
     VkShaderModule sm_att;
     VkPipeline p_att;
     uint32_t att_t;
-    /* R43: the long-block attention in 16-key tiles (attn_q8.comp) for
+    /* the long-block attention in 16-key tiles (attn_q8.comp) for
        qwen4exp's shape: HPG 8, hd 256, eight-bit K/V */
     VkShaderModule sm_aq;
     VkPipeline p_aq;
     VkShaderModule sm_kvs, sm_kvb;
     VkPipeline p_kvs, p_kvb;
-    /* R43: attn_q8's V block-layout scratch and float output, carved from
+    /* attn_q8's V block-layout scratch and float output, carved from
        o_part after the QSA scores it may share; and the range state */
     size_t o_aqv, o_aqout, o_aqstate;
-    size_t o_hcq32b; /* R43 hc_w8: residual of the mixers' activations */
     uint32_t at_g[2];
     uint32_t at_hd[2]; /* and the head's numbers of each kind */
     int gelu;          /* the feed-forward's activation: md's */
@@ -447,8 +435,6 @@ struct janas_gpu_tok {
        first), beta and alpha, their raw output, the betas and decays used
        (for the log), the query's gates, the final hidden states */
     size_t o_xnf, o_mix, o_z, o_conv, o_ba, o_att, o_bd, o_gate, o_hid;
-    /* the same in the eight-bit products' second (residual) pass */
-    size_t o_q256b, o_q32b, o_h2, o_h32b;
     int log_ok; /* the model's log is where the GPU reads and writes */
     /* a mixture: a submission a layer ([n][all][hidden], n_layer + 1 of
        them, each recorded for the runs in seg_nch), its shaders; the
@@ -473,7 +459,7 @@ struct janas_gpu_tok {
     struct stage stash;
     size_t stash_per;
     uint32_t stash_len;
-    /* R41: one batch submission a layer in the joined group (its mixer
+    /* one batch submission a layer in the joined group (its mixer
        segments and stash copies with the layer's experts' command buffer):
        the stash copies' own command buffers and the host-visible snapshot
        of each block's router choice for lp_note */
@@ -498,9 +484,6 @@ struct janas_gpu_tok {
     VkPipeline p_tk, p_ga, p_cb, p_sm;
     size_t o_r, o_pe, o_pw, o_shw, o_sh, o_xg, o_egu, o_eh, o_dout, o_gt, o_inv,
         o_tab1, o_tab2, o_ind;
-    /* the same activations' second (residual) pass (two-pass precise) */
-    size_t o_xgb, o_eh2;
-    int two_pass;
     int stop_after_attn; /* MTP prompt prefill: only the KV of the layer */
     /* a dense layer's or a shared expert's activation as floats and in
        blocks of 32, where a down matrix is in blocks of 32 */
@@ -607,7 +590,7 @@ int janas_gt_submit_wait2(struct janas_gpu *g, VkCommandBuffer pre,
 /* cbs[0..n) in one submission, NULL ones left out; waited for if wait */
 int janas_gt_submit_list(struct janas_gpu *g, const VkCommandBuffer *cbs,
                          uint32_t n, int wait);
-/* R42: submit a batch, do host-side work while the GPU runs, then wait */
+/* submit a batch, do host-side work while the GPU runs, then wait */
 int janas_gt_submit_list_begin(struct janas_gpu *g, const VkCommandBuffer *cbs,
                                uint32_t n);
 int janas_gt_wait_fence(struct janas_gpu *g);
@@ -635,14 +618,13 @@ void janas_gt_rec_norm_quant_p(struct janas_gpu *g, struct janas_gpu_tok *t,
 void janas_gt_rec_hd(struct janas_gpu *g, struct janas_gpu_tok *t,
                      VkPipeline *bound, VkDeviceAddress x, uint32_t d,
                      uint32_t n, int perm, VkDeviceAddress q256,
-                     VkDeviceAddress q32, VkDeviceAddress q256b,
-                     VkDeviceAddress q32b, int det);
+                     VkDeviceAddress q32, int det);
 /* x (n vectors of d floats) quantized into q32 layout (blocks of 32),
    scale applied to x first (0: as it is) */
 void janas_gt_rec_quant32(struct janas_gpu *g, struct janas_gpu_tok *t,
                           VkPipeline *bound, VkDeviceAddress x,
-                          VkDeviceAddress q32, VkDeviceAddress q32b, uint32_t d,
-                          uint32_t n, float scale);
+                          VkDeviceAddress q32, uint32_t d, uint32_t n,
+                          float scale);
 int janas_gt_rec_gemma_moe(struct janas_gpu *g, struct janas_gpu_tok *t,
                            const struct janas_gpu_tok_model *md,
                            const struct janas_gpu_tok_layer *ly,

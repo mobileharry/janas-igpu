@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // qwen4exp's mix, its up projection and gated mean in one pass (after
 // inferzero's hc_upmix): the up matrix's Q8_0 rows against the rank-256
@@ -29,14 +31,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FO
 // res, xn: [n][hc][dm] floats; rinv: [n][hc]; nw: [hc][dm]; out: [n][dm]
 layout(push_constant) uniform P {
     uvec2 w, x, res, rinv, xn, nw, out_;
-    uint n, dm, hc, mode, q2off;
+    uint n, dm, hc, mode;
 } p;
-
-uvec2 addv(uvec2 a, uint o)
-{
-    uint c, lo = uaddCarry(a.x, o, c);
-    return uvec2(lo, a.y + c);
-}
 
 shared uint sw[HC * 8u * 8u * COLS];
 shared float swd[HC * 8u * COLS];
@@ -96,9 +92,8 @@ void main()
         [[unroll]] for (uint k = 0; k < 4u; k++)
             [[unroll]] for (uint c = 0; c < 4u; c++)
                 gate[k][c] = 0.0;
-        uint npass = p.q2off != 0u ? 2u : 1u;
-        for (uint pass = 0; pass < npass; pass++) {
-            U4 X = U4(pass == 0u ? p.x : addv(p.x, p.q2off));
+        {
+            U4 X = X0;
             /* the batch's activations: 32 q32 blocks, one a token */
             [[unroll]] for (uint q = 0; q < 4u; q++) {
                 uint idx = tid + q * 128u;

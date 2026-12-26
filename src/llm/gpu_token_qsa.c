@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu_token_qsa.c - Qwen3.8-Flash-Next's sparse attention in the whole token
  * on the GPU (gpu_token_impl.h), as model_qsa.c computes it: in each
@@ -49,7 +51,7 @@ int janas_gt_rec_qsa(struct janas_gpu *g, struct janas_gpu_tok *t,
     if (!RAW || !POOL || !QN || !KN || (ix_w8 && !WQK))
         return -1;
     if (ix_w8) {
-        /* R43: the queries and keys in one Q8_0 W8 GEMM (rows q then k) */
+        /* the queries and keys in one Q8_0 W8 GEMM (rows q then k) */
         struct janas_matvec_task ix = {.type = JANAS_Q8_0,
                                        .w = ly->ix_qk8,
                                        .rows = (nh + 1u) * d,

@@ -37,7 +37,6 @@ layout(push_constant) uniform P {
     uvec2 list; /* attn_decode.comp's, if set: the positions' count */
     uint ls, window;
     uvec2 xf;
-    uvec2 q256b, q32b;
 } p;
 
 shared float m8[32];        /* the block's maxima, eight values each */
@@ -145,59 +144,4 @@ void main()
     if (t == 0u)
         Q.v[base + 72u] = floatBitsToUint(dd);
     barrier();
-    if (set(p.q256b)) {
-        U Q2 = U(p.q256b);
-        float r = v - float(qa) * dd;
-        float rm = subgroupClusteredMax(abs(r), 8u);
-        if (t % 8u == 0u)
-            m8[t / 8u] = rm;
-        barrier();
-        float rm256 = 0.0;
-        for (uint k = 0; k < 32u; k++)
-            rm256 = max(rm256, m8[k]);
-        precise float dd2 = div_cr(rm256, 127.0);
-        float id2 = dd2 > 0.0 ? div_cr(1.0, dd2) : 0.0;
-        int qa2 = q8(r, id2);
-        uint wa2 = subgroupClusteredOr((uint(qa2) & 0xffu) << (8u * (t % 4u)), 4u);
-        if (t % 4u == 0u)
-            Q2.v[base + t / 4u] = wa2;
-        int ca2 = subgroupClusteredAdd(qa2, 8u);
-        if (t % 8u == 0u)
-            s8a[t / 8u] = ca2;
-        barrier();
-        if (t < 8u) {
-            int sa0 = s8a[4u * t] + s8a[4u * t + 1u], sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
-            Q2.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
-        }
-        if (t == 0u)
-            Q2.v[base + 72u] = floatBitsToUint(dd2);
-        barrier();
-    }
-    if (set(p.q32b)) {
-        U Q322 = U(p.q32b);
-        float r = v - float(qb) * d32;
-        float rm = subgroupClusteredMax(abs(r), 8u);
-        if (t % 8u == 0u)
-            m8[t / 8u] = rm;
-        barrier();
-        uint l2 = t / 32u;
-        float m32b = max(max(m8[4u * l2], m8[4u * l2 + 1u]), max(m8[4u * l2 + 2u], m8[4u * l2 + 3u]));
-        precise float d32b = div_cr(m32b, 127.0);
-        float idb = d32b > 0.0 ? div_cr(1.0, d32b) : 0.0;
-        int qb2 = q8(r, idb);
-        uint wb2 = subgroupClusteredOr((uint(qb2) & 0xffu) << (8u * (t % 4u)), 4u);
-        if (t % 4u == 0u)
-            Q322.v[base + t / 4u] = wb2;
-        int cb2 = subgroupClusteredAdd(qb2, 8u);
-        if (t % 8u == 0u)
-            s8b[t / 8u] = cb2;
-        barrier();
-        if (t < 8u) {
-            int sb0 = s8b[4u * t] + s8b[4u * t + 1u], sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
-            Q322.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
-            precise float dt2 = div_cr(
-                max(max(m8[4u * t], m8[4u * t + 1u]), max(m8[4u * t + 2u], m8[4u * t + 3u])), 127.0);
-            Q322.v[base + 72u + t] = floatBitsToUint(dt2);
-        }
-    }
 }

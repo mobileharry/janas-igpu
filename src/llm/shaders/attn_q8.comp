@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // Attention of a prompt block in 16-key tiles, copied from inferzero
 // zero/kernels/ops_attn.cl attn_q8 (Qwen4's GQA 8, precise geometry: HS 2 x
@@ -108,7 +110,7 @@ void main()
         b_first = f0 / 16u;
     }
     uint b_last = last / 16u;
-    /* R43: double-buffered shared tile; the next 16-key block is fetched
+    /* double-buffered shared tile; the next 16-key block is fetched
        into registers while the current one is computed */
     uint rk[2], rv[2];
     {

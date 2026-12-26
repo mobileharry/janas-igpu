@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
 // Q4_K expert matrices (down): 64 rows by 64 vectors a tile, 256 threads,
 // flat shared arrays; the arithmetic is q4k_mmid's (groups of 32 staged 4

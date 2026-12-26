@@ -3871,7 +3871,7 @@ DOTN(q5_0_dotn_body)(const struct janas_block_q5_0 *w,
  * on twelve threads (24 Oct 2026).
  */
 #define B32XT 288 /* bytes a vector a group: 256 transposed, 8 int32 sums */
-/* R37: the transposed vectors were capped at 48 KiB, which for a 2048-wide
+/* the transposed vectors were capped at 48 KiB, which for a 2048-wide
    row (nb 64, 18 KiB a vector) held only two vectors: a pass of 3 or 4
    tokens then read every Q8_0 matrix twice, once for each group of two.
    Up to eight vectors now share one read, in a heap buffer per thread. */

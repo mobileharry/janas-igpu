@@ -1,5 +1,7 @@
 ﻿/* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu_token.c - a whole token on the GPU with one submission (see
  * gpu_token.h): its buffers and shaders, the checks, the commands of a
@@ -532,12 +534,12 @@ static int make_buf(struct janas_gpu *g, struct janas_gpu_tok *t, size_t bytes)
     return 0;
 }
 
-/* R42: bytes the joined group's workspace (gpu_token_moe.c join_layout)
+/* bytes the joined group's workspace (gpu_token_moe.c join_layout)
    takes for n tokens, so the token buffer can hold a whole layer-major
    group (4096 tokens with JANAS_PREFILL_GROUP=64) */
 static size_t join_need_tokens(const struct janas_gpu_tok *t,
                                const struct janas_gpu_tok_model *md,
-                               uint32_t n, int use_w8)
+                               uint32_t n)
 {
     size_t np = (size_t)n * md->k, nbd = md->dm / JANAS_QK, total = 0;
 #define ADDJ(bytes)                                                            \
@@ -550,7 +552,7 @@ static size_t join_need_tokens(const struct janas_gpu_tok *t,
     size_t q = (size_t)n * nbd * 320;
     size_t tb1 = (t->tiles1 + 2 * (nt + md->n_expert)) * 16,
            tb1w = ((size_t)t->tiles1 + 4 * 2240) * 16;
-    /* R42: dout shares the dead-before-down group (join_layout) */
+    /* dout shares the dead-before-down group (join_layout) */
     ADDJ(q);                         /* q256 */
     ADDJ(q);                         /* q32 */
     ADDJ((size_t)n * t->ffp * 2 * 4); /* gu */
@@ -571,11 +573,6 @@ static size_t join_need_tokens(const struct janas_gpu_tok *t,
     ADDJ((t->tiles2 + nt + md->n_expert) * 16);
     ADDJ(256); /* ind */
     ADDJ((size_t)n * md->dm * 4); /* yd */
-    if (use_w8) {
-        size_t wb = (size_t)md->eff * md->dm,
-               sb = (size_t)md->eff * (md->dm / 256) * 40;
-        ADDJ(64 * 2 * (wb + sb));
-    }
 #undef ADDJ
     return (total + 255) / 256 * 256;
 }
@@ -647,12 +644,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
        their buffers in whole groups, the rest zero */
     t->ffp = (md->ff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
     t->effp = (md->eff + JANAS_QK - 1) / JANAS_QK * JANAS_QK;
-    {
-        /* R43 accepted configuration is the single-pass A combo: the
-           two-pass precise path stays available as an opt-in experiment */
-        const char *tp = getenv("JANAS_GPU_2PASS");
-        t->two_pass = tp ? atoi(tp) > 0 : 0;
-    }
     /* the constants the passes read (the router and recurrent layers'
        parameters, the n-gram embeddings' convolution) first, so the joined
        group's workspace can reuse every scratch range after them */
@@ -682,7 +673,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->par[(size_t)md->n_layer * PAR_N + PAR_R] =
                 take(&at, (size_t)(md->n_expert + 1) * md->dm * 4);
     }
-    /* R43: attn_q8's transposition range state (JANAS_GPU_ATT_Q8); its
+    /* attn_q8's transposition range state (JANAS_GPU_ATT_Q8); its
        big block-layout K/V scratch is host memory imported by the GPU, off
        the token buffer's stage */
     if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
@@ -695,25 +686,15 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     t->o_q32 = take(&at, nb * big / JANAS_QK * 320);
     t->o_tok_q256 = t->o_q256;
     t->o_tok_q32 = t->o_q32;
-    if (md->hc) {
+    if (md->hc)
         t->o_hcq32 =
             take(&at, nb * ((size_t)md->hc * md->dm) / JANAS_QK * 320);
-        if (t->two_pass)
-            t->o_hcq32b =
-                take(&at, nb * ((size_t)md->hc * md->dm) / JANAS_QK * 320);
-    }
-    if (t->two_pass) {
-        t->o_q256b = take(&at, nb * big / JANAS_QK * 320);
-        t->o_q32b = take(&at, nb * big / JANAS_QK * 320);
-        t->o_tok_q256b = t->o_q256b;
-        t->o_tok_q32b = t->o_q32b;
-    }
     t->o_qkv = take(&at, nb * (qd + 2 * kvd) * 4);
     t->o_ywo = take(&at, nb * md->dm * 4);
     uint32_t al_ne = md->n_expert;
     int alias_expert = al_ne && md->k;
     if (alias_expert) {
-        /* R42: the expert down output (dout) is written after the shared
+        /* the expert down output (dout) is written after the shared
            expert and gate/up/act, so it reuses gu/h/xg/egu's space: the
            base buffer fits a 4096-token group's stash in the same heap */
         size_t np = (size_t)nb * md->k, nbd = md->dm / JANAS_QK;
@@ -734,8 +715,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         t->o_gu = take(&at, nb * t->ffp * 2 * 4);
         t->o_h = take(&at, nb * t->ffp / JANAS_QK * 320);
     }
-    if (t->two_pass)
-        t->o_h2 = take(&at, nb * t->ffp / JANAS_QK * 320);
     t->o_yd = take(&at, nb * md->dm * 4);
     t->o_rope = take(&at, nb * md->n_rot * 4);
     t->o_rope2 = md->n_rot_swa ? take(&at, nb * md->n_rot_swa * 4) : 0;
@@ -811,7 +790,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->o_ngemb = take(&at, nb * md->dm * 4);
         }
     }
-    /* R43: attn_q8's V block scratch and output inside o_part, after the
+    /* attn_q8's V block scratch and output inside o_part, after the
        QSA scores it may share; only when all three fit (qwen4exp's 136 MiB
        inside part's 137 MiB) */
     if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
@@ -865,10 +844,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         t->o_eh = take(&at, np * nbf * 320);
         t->o_gt = take(&at, np * 4);
         t->o_inv = take(&at, np * 4);
-        if (t->two_pass) {
-            t->o_xgb = take(&at, np * nbd * 320);
-            t->o_eh2 = take(&at, np * nbf * 320);
-        }
         t->tiles1 = 3 * 2 * ne;
         t->tiles2 = 3 * ne;
         /* blocks of mvid_n tokens or fewer in tiles of MVID_NV vectors: by
@@ -907,8 +882,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
     if (d32 || md->hd_block) {
         t->o_hf = take(&at, nb * t->ffp * 4);
         t->o_h32 = take(&at, nb * t->ffp / JANAS_QK * 320);
-        if (t->two_pass)
-            t->o_h32b = take(&at, nb * t->ffp / JANAS_QK * 320);
     }
     /* weights in a rotated basis: a vector before and after its turn, as
        wide as the widest input of a product */
@@ -943,15 +916,10 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         return NULL;
     }
     if (md->hc && ne && md->group_tokens > nb) {
-        const char *we = getenv("JANAS_MOE_W8");
-        int use_w8 = we && atoi(we) > 0;
-        if (!t->two_pass) {
-            size_t need =
-                t->jb + join_need_tokens(t, md, md->group_tokens, use_w8);
-            if (need > at)
-                at = need;
-        }
-        /* R42: contiguous group area for the fields join_layer reads in
+        size_t need = t->jb + join_need_tokens(t, md, md->group_tokens);
+        if (need > at)
+            at = need;
+        /* contiguous group area for the fields join_layer reads in
            place and that stash would otherwise move every layer/block */
         t->grp_qstride = (size_t)md->dm / JANAS_QK * 320;
         t->grp_pstride = (size_t)md->k * 4;
@@ -970,12 +938,6 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
         at += (qb + 255) / 256 * 256;
         t->o_grp_q32 = at;
         at += (qb + 255) / 256 * 256;
-        if (t->two_pass) {
-            t->o_grp_q256b = at;
-            at += (qb + 255) / 256 * 256;
-            t->o_grp_q32b = at;
-            at += (qb + 255) / 256 * 256;
-        }
         t->o_grp_pe = at;
         at += (pb + 255) / 256 * 256;
         t->o_grp_pw = at;
@@ -998,10 +960,10 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
        invalidated by hand where it is not coherent */
     if (getenv("JANAS_GPU_VERBOSE"))
         fprintf(stderr,
-                "gpu token: buffer %zu MiB, nb %u, part_floats %zu, two_pass %d\n"
+                "gpu token: buffer %zu MiB, nb %u, part_floats %zu\n"
                 "gpu dims: dm %u hc %u hc_rank %u ff %u eff %u n_layer %u "
                 "n_expert %u k %u n_head %u hd %u n_kv %u\n",
-                at >> 20, t->nb, t->part_floats, t->two_pass, md->dm, md->hc,
+                at >> 20, t->nb, t->part_floats, md->dm, md->hc,
                 md->hc_rank, md->ff, md->eff, md->n_layer, md->n_expert,
                 md->k, md->n_head, md->hd, md->n_kv);
     if (make_buf(g, t, at) != 0) {
@@ -1093,7 +1055,7 @@ static struct janas_gpu_tok *tok_create(struct janas_gpu *g,
             t->p_att = VK_NULL_HANDLE;
         }
     }
-    /* R43: prompt attention in 16-key tiles (attn_q8.comp), qwen4exp's
+    /* prompt attention in 16-key tiles (attn_q8.comp), qwen4exp's
        shape only (HPG 8, hd 256, eight-bit K/V, 16-lane subgroups) */
     if (janas_gt_att_q8_on() && md->n_head == md->n_kv * 8u &&
         md->hd == 256 && md->kt == JANAS_KVT_I8 && md->vt == JANAS_KVT_I8 &&
@@ -1705,8 +1667,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                 pl && pl->post_ffn ? pl->out_scale : 0.0f);
             if (md->hd_block) /* the layer's input turned */
                 janas_gt_rec_hd(g, t, &bound, ly->rec ? XNF : HDX, md->dm, n, 0,
-                                B + t->o_q256, B + t->o_q32, B + t->o_q256b,
-                                B + t->o_q32b, 0);
+                                B + t->o_q256, B + t->o_q32, 0);
             janas_gt_stamp(g, t, PH_NORM);
         }
         if (l)
@@ -1721,7 +1682,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                 md->n_expert ? XNF : HDX, md->dm, md->eps, n);
             if (md->hd_block) /* the feed-forward's input turned */
                 janas_gt_rec_hd(g, t, &bound, HDX, md->dm, n, 0, B + t->o_q256,
-                                B + t->o_q32, B + t->o_q256b, B + t->o_q32b, 0);
+                                B + t->o_q32, 0);
             janas_gt_stamp(g, t, PH_NORM);
         }
         SW = X, X = XN, XN = SW;
@@ -1775,8 +1736,7 @@ static int record(struct janas_gpu *g, struct janas_gpu_tok *t,
                 pl->post_ffn ? pl->out_scale : 0.0f);
             if (md->hd_block) /* the output head's input turned */
                 janas_gt_rec_hd(g, t, &bound, hid ? B + t->o_hid : HDX, md->dm,
-                                n, 0, B + t->o_q256, B + t->o_q32,
-                                B + t->o_q256b, B + t->o_q32b, 0);
+                                n, 0, B + t->o_q256, B + t->o_q32, 0);
         }
         if (first < n) {
             if (janas_gt_rec_product(g, t, &bound, output,
@@ -2299,7 +2259,7 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
         lmax = len[b] > lmax ? len[b] : lmax;
     }
     const char *je_slim = getenv("JANAS_MOE_JOIN");
-    /* R42: the joined stage takes q256/q32/pe/pw/shw from the stash into
+    /* the joined stage takes q256/q32/pe/pw/shw from the stash into
        its own workspace and never carries the shared output there, so its
        slots omit sh (and q32 unless a routed expert reads blocks of 32) */
     t->stash_slim = je_slim && atoi(je_slim) != 0 && md->hc && md->n_expert &&
@@ -2331,7 +2291,7 @@ int janas_gpu_tok_group(struct janas_gpu *g, struct janas_gpu_tok *t,
                     .ctx = ctx,
                     .logits = logits,
                     .hi = hidden};
-    /* R42: a prompt's first group prefetches the experts its previous
+    /* a prompt's first group prefetches the experts its previous
        prompt used (whole-prompt union); later groups the last group's */
     const uint8_t *pf_save = t->lp_pf;
     if (t->lp_cur && t->lp_prev_prompt) {

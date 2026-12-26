@@ -1,8 +1,37 @@
-# janas-igpu R29 benchmark summary
+# janas-igpu benchmark summary (R48 / R44)
 
-This document records the benchmark and regression results measured for the R29 milestone (R27 results are kept below). It is a local report for this fork, not an official Janas hardware-report table. The official `janas-bench` tool remains the format to use when reporting a machine to upstream Janas.
+This document records the local benchmark and regression results for the R48 milestone, which keeps the accepted R44 behavior and performance equivalent, followed by historical R29/R27 results. It is a local report for this fork, not an official Janas hardware-report table. The official `janas-bench` tool remains the format to use when reporting a machine to upstream Janas.
 
-## R29 build and environment
+## R48 / R44 build and environment
+
+- R48 source: `feat/r48-milestone-cleanup` (based on R44 `d272301`; local milestone commit and tag `r48-r44-13g` recorded in `rounds/REPORT-20261226-R48.md`); upstream base `e4dd00d` (Release 2026-12-16, corrected).
+- inferzero reference for the R48 audit: release `2026.12.25.01`, tag `c4276a48`, source HEAD `91b0ec67` (license/notice in `docs/inferzero/`; port notes in `docs/INFERZERO-PORT.md`).
+- Machine: Intel Core Ultra 7 155H (6 P-cores / 8 E-cores / 2 LP-E cores, 16 cores / 22 threads), Intel Arc integrated GPU (driver 101.9261), Vulkan 1.4.364, 32 GB shared memory, Windows 11.
+- Model: `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` GGUF direct read with built-in MTP (H10), 128K context, 13 GiB expert cache.
+- Runtime env: `JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1`; calibration cache `janas-igpu-r43-mjh-cal` (`tuned=2 / hardware=same`).
+- Protocol: `usage.janas.input_seconds` for prefill, 512-token decode tests (`plan` / `code` / `prose` / `edit`; temp0, thinking off), 3-round medians where applicable, no `--fast` or precision reduction.
+
+## R48 results
+
+| Item | R48 | R44 baseline | Note |
+|---|---:|---:|---|
+| Prefill 8K (tok/s) | 287.6 | 275.6 | 3-round median 263.0 / 290.1 / 287.6; single-day A/B in R48 report |
+| 2000 needle (tok/s) | 241.2 PASS | 242.8 PASS | `r48-gate` |
+| 110K needle (tok/s) | 185.8 PASS | 179.1 PASS | `r48-gate` |
+| 128K temp0 plan / code / prose / edit (tok/s) | 26.36 / 37.00 / 26.11 / 29.60 | 28.19 / 37.87 / 25.88 / 33.95 | warm r2; same-day A/B in R48 report |
+| 128K temp0 four-prompt geometric (tok/s) | 29.47 | 31.12 | warm r2; same-day R44/R48 A/B delta +8.4% |
+| 6.8K depth median (tok/s) | 20.23 | 20.48 | 19.21 / 20.25 / 20.23 |
+| PPL | 4.1364 ± 0.2710 | 4.1364 ± 0.2710 | 10 × 256 chunks, 1270 tokens scored |
+| Quality S1 / S5 / E2E | 3/3 PASS | 3/3 PASS | quality gate |
+| Numerics | 4/4 | 4/4 | math / code / prose / zh |
+| Long-numerics answer | 536 | 536 | 669-token prompt |
+| Fixed four temp0 prompt hashes | 4/4 identical to R44 | 4/4 identical | `6bb24382` / `1089354e` / `fe011815` / `cf856d7d` |
+| Startup / gate Commit peak / Available low (GB) | 18.09 / 19.99 / 3.60 | 18.09 / 19.63 / 4.03 | fuse sampler; gate included 110K needle, after-needle 19.62 / 4.01 |
+| Decode CPU average (%) | 61.85 | 62.5 | r2 warm short prompts |
+
+R48 removed unused two-pass precise / `hc_w8` / `moe_rg` / expert W8 paths and four dead shaders, corrected inferzero attribution and R48/R44 docs, and added the community acknowledgements requested for both upstream projects. See `rounds/REPORT-20261226-R48.md` in the working repository for raw commands, official-engine comparison and full regression details.
+
+## R29 build and environment (historical)
 
 - Source commit: `666e9d0` (R28+R29: lazy host commit and tail single-block GPU prefill), tag `r29-c3-13g-128k`
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)

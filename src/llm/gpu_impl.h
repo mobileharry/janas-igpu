@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 /*
  * gpu_impl.h - the insides of the GPU (private to gpu.c and gpu_token.c):
  * the Vulkan functions it loads, its regions and stages, and the helpers
@@ -196,12 +198,12 @@ struct janas_gpu {
     /* Q4_K on many vectors in tiles (q4k_mm.comp), MM_ROWS x MM_VECS */
     VkShaderModule sm_w8qd, sm_w8qg;
     VkPipeline pipe_w8qd, pipe_w8qg;
-    VkShaderModule sm_w5kd, sm_w5kg; /* R43: Q5_K W8 dense decode + GEMM */
+    VkShaderModule sm_w5kd, sm_w5kg; /* Q5_K W8 dense decode + GEMM */
     VkPipeline pipe_w5kd, pipe_w5kg;
-    VkShaderModule sm_w4kd; /* R43: Q4_K W8 dense decode (same GEMM) */
+    VkShaderModule sm_w4kd; /* Q4_K W8 dense decode (same GEMM) */
     VkPipeline pipe_w4kd;
-    struct stage w8s; /* R41: Q8_0 W8 dense weight staging */
-    /* R42: cached mixer command buffer W8 slots (owner decodes, other
+    struct stage w8s; /* Q8_0 W8 dense weight staging */
+    /* cached mixer command buffer W8 slots (owner decodes, other
        blocks reuse; slot_off reset for each recording) */
     int w8_cache_mode; /* 0 off, 1 owner decode, 2 reuse */
     uint32_t w8_slot_off;
@@ -225,9 +227,9 @@ struct janas_gpu {
     /* a mixture's experts in one dispatch (experts_id): Q4_K, Q6_K_P,
        Q6_K, MXFP4 */
     VkShaderModule sm_id4, sm_id6, sm_id6s, sm_idmx, sm_id3, sm_id5, sm_idx4,
-        sm_idxd, sm_idxw, sm_idx4w, sm_id4rg, sm_id5rg;
+        sm_idx4w;
     VkPipeline pipe_id4, pipe_id6, pipe_id6s, pipe_idmx, pipe_id3, pipe_id5,
-        pipe_idx4, pipe_idxd, pipe_idxw, pipe_idx4w, pipe_id4rg, pipe_id5rg;
+        pipe_idx4, pipe_idx4w;
     /* ... and in blocks of 32 or 64 (b32_mmid.comp): IQ4_NL, Q5_0, Q2_0 */
     VkShaderModule sm_idb[4];
     VkPipeline pipe_idb[4];

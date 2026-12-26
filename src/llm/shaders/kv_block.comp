@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright (C) 2026 Maurizio Cammalleri */
+/* Portions adapted from inferzero (Apache-2.0, Copyright the inferzero authors).
+   See docs/inferzero/LICENSE, docs/inferzero/NOTICE and docs/INFERZERO-PORT.md. */
 #version 450
-// R43: the row-major eight-bit V cache transposed into inferzero attn_q8's
+// the row-major eight-bit V cache transposed into inferzero attn_q8's
 // 16-key block layout for the scratch inside o_part: V as [block][dim][key]
 // bytes (four key groups a uint). K is read directly row-major (uvec4 a
 // lane) by attn_q8.comp. One work-group a block a KV head (grid x = 64,

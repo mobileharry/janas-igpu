@@ -4,7 +4,7 @@
 
 Janas itself stays under GPL-3.0-or-later. Some of the prefill code, data layouts and GPU kernels come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors). Its license and notice are in `docs/inferzero/`, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 
-**Current milestone: R48**, source commit `36cd0cc`, tag `r48-r44-13g`. R48 keeps the accepted R44 behavior: it checked the newest inferzero work, cleaned out paths we never adopted, and finished the attribution and docs. The current profile is the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF with built-in MTP, 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
+**Current milestone: R48**, source commit `36cd0cc`, tag `r48-13g`. R48 keeps the accepted R44 behavior: it checked the newest inferzero work, cleaned out paths we never adopted, and finished the attribution and docs. The current profile is the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF with built-in MTP, 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
 
 ```text
 JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1

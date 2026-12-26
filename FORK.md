@@ -8,7 +8,7 @@ The upstream engine stays under GPL-3.0-or-later. Parts of the prefill code come
 
 - Upstream base: `e4dd00d` (Release 2026-12-16, corrected)
 - Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) / [Gitee](https://gitee.com/iamharry/janas-igpu)
-- Current milestone: R48 on branch `feat/r48-milestone-cleanup`, commit `36cd0cc`, local tag candidate `r48-r44-13g`
+- Current milestone: R48 on branch `feat/r48-milestone-cleanup`, source commit `36cd0cc`, tag `r48-r44-13g`
 - Benchmarks: [BENCHMARKS.md](BENCHMARKS.md); full runs and three-way comparison notes are in `rounds/REPORT-20261226-R48.md` of my local work repo
 - Status: experimental. This fork does not replace upstream defaults or production config, and no model files or binaries are included.
 

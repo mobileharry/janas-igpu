@@ -1,32 +1,48 @@
 # Janas
 
-> **Fork notice – `janas-igpu`.** Unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16, corrected). Maintainer: [Harry Chen](https://gitee.com/iamharry). Current release: R48 candidate `janas-igpu-v20261226-r48`, tag `r48-r44-13g` (previous: `janas-igpu-v20261222-r35`). Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) / [Gitee](https://gitee.com/iamharry/janas-igpu). Licence: GPL-3.0-or-later; portions of the prefill algorithms, data layouts and GPU kernel structure are adapted from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors), see [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) and `docs/inferzero/`. This project is not a fork of inferzero. See [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md); upstream README below.
+`janas-igpu` is an unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16). I'm [Harry Chen](https://gitee.com/iamharry), and I use it on a Core Ultra 7 155H with Arc Graphics, 32 GB shared memory and Windows 11 to run Qwen4-35B-A3B with a 128K context. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) and [Gitee](https://gitee.com/iamharry/janas-igpu).
 
-### Acknowledgements
+Janas itself stays under GPL-3.0-or-later. Some of the prefill code, data layouts and GPU kernels come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors). Its license and notice are in `docs/inferzero/`, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 
-Thanks to Maurizio "camauri" Cammalleri for Janas and the [prabanta-dev/janas](https://github.com/prabanta-dev/janas) project, which is the upstream engine of this fork. Thanks also to the [inferzero](https://github.com/rizagp/inferzero) authors for their prefill algorithms, data layouts and GPU kernel work, which this fork adapts under Apache-2.0. The copyright and license notices of both projects are retained; this fork is maintained independently and is not affiliated with or endorsed by either project.
+**Current milestone: R48**, source commit `36cd0cc`, local tag candidate `r48-r44-13g`. R48 keeps the accepted R44 behavior: it checked the newest inferzero work, cleaned out paths we never adopted, and finished the attribution and docs. The current profile is the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF with built-in MTP, 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
 
-### R48 / R44 vs upstream Janas-LLM
+```text
+JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1
+```
 
-Same machine: Intel Core Ultra 7 155H (6P+8E+2LP, 22 threads), Intel Arc iGPU, 32 GB shared memory, Windows 11; model Qwen4-35B-A3B. R44/R48 use the H10 `UD-IQ4_XS` GGUF direct read with built-in MTP, 128K context, 13 GiB expert cache and GPU block prefill; upstream Janas v2026.12.16 reference numbers are from R22 (32K, `gq4km` JNS + MTP q8), so cross-engine rows are reference comparisons across model formats.
+More details: [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
-| Metric | Upstream Janas v2026.12.16 C1 (32K) | R44 (128K) | R48 (128K) | R48 vs upstream |
-|---|---:|---:|---:|---:|
-| Context window (tokens) | 32,768 | **131,072** | **131,072** | **+300%** |
-| Prefill 8K (tok/s) | 99.1 | 275.6 | 287.6 | **+190.2%** |
-| 2000 needle (tok/s) | – | 242.8 | 241.2 | – |
-| 110K needle (tok/s) | – | 179.1 | 185.8 | – |
-| Decode 512 plan (tok/s) | 25.91 | 28.19 | 26.36 | +1.7% |
-| Decode 512 code (tok/s) | 31.83 | 37.87 | 37.00 | +16.2% |
-| Decode 512 prose (tok/s) | 23.96 | 25.88 | 26.11 | +9.0% |
-| Decode 512 edit (tok/s) | 34.28 | 33.95 | 29.60 | -13.7% |
-| 128K temp0 4-prompt geometric (tok/s) | – | 31.12 | 29.47 | – |
-| 6.8K depth median (tok/s) | – | 20.48 | 20.23 | – |
-| PPL | – | 4.1364 ± 0.2710 | 4.1364 ± 0.2710 | – |
-| Commit peak (GB) | 29.34 | 19.63 | 19.99 | **-31.9%** |
-| Quality S1/S5/E2E / fixed 4 prompts | 3/3 / – | 3/3 / 4/4 | 3/3 / 4/4 | – |
+## Three-way comparison
 
-> Local measurements on one machine: upstream C1 from R22 (2026-12-19) with `gq4km` JNS + MTP q8; R44 from the R44 report (2026-12-25/26); R48 from the R48 report (2026-12-26), behavior/performance equivalent to R44. Both use 13 GiB expert cache and no `--fast` or precision reduction. Temp0 decode readings vary with MTP draft sampling; R48 fixed-four hashes match R44 historical raw 4/4 and same-day R44/R48 A/B is in the R48 report. R48 gate Commit peak 19.99 GB includes the 110K needle run; after the 2000-token gate it is 19.62 GB against R44 19.61 GB. R48 validation results are filled in [BENCHMARKS.md](BENCHMARKS.md) and `rounds/REPORT-20261226-R48.md`; raw conditions and other tests: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md).
+Same machine: Intel Core Ultra 7 155H, Intel Arc iGPU, 32 GB shared memory, Windows 11; same Qwen4 UD-IQ4_XS GGUF with MTP q8, temperature 0 and thinking off.
+
+Versions: Janas official `2026-12-16` / `e4dd00d`; inferzero official `2026.12.25.01` / `c4276a48` (source `91b0ec67`); R48 commit `36cd0cc`.
+
+| Category | Metric | Janas 2026-12-16 | inferzero 2026.12.25.01 | R48 |
+|---|---|---:|---:|---:|
+| **Prefill** | 8K prefill (tok/s) | 81.1 | 313.8 | 287.6 |
+| **Prefill** | 110K needle (tok/s) | — | 228.5 | 185.8 |
+| **Decode** | 128K temp0 plan (tok/s) | 29.39 | 17.95 | 26.36 |
+| **Decode** | 128K temp0 code (tok/s) | 36.42 | 21.28 | 37.00 |
+| **Decode** | 128K temp0 prose (tok/s) | 25.76 | 17.87 | 26.11 |
+| **Decode** | 128K temp0 edit (tok/s) | 31.90 | 22.16 | 29.60 |
+| **Decode** | 128K temp0 four-prompt geometric mean (tok/s) | 30.62 | 19.72 | 29.47 |
+| **Decode** | 6.8K depth median (tok/s) | 19.62 | 16.44 | 20.23 |
+| **Accuracy** | PPL | 4.1967 | — | 4.1364 |
+| **Accuracy** | quality passed (/3) | 3 | 3 | 3 |
+| **Accuracy** | numerics passed (/4) | 4 | 4 | 4 |
+| **Accuracy** | long-numerics answer | 536 | 536 | 536 |
+| **Accuracy** | 2000 needle passed (1=pass) | 1 | 1 | 1 |
+| **Memory** | startup Commit (GB) | 28.00 | 17.63 | 18.09 |
+| **Memory** | gate Commit peak (GB) | 28.73 | 18.50 | 19.99 |
+| **Memory** | gate Available low (GB) | 5.17 | 5.59 | 3.60 |
+| **CPU** | decode hot average (%) | 63.05 | 4.9 | 61.85 |
+
+Janas official ran its upstream 32K context profile with the H10 GGUF, cache 13, automatic MTP and no fork environment variables. That is why 110K needle has no value, and its edit answer was 180 tokens against 146 for R48. inferzero ran Balanced mode without Fast, 128K context, MTP and its default 4096 chunk; it has no PPL interface, its first start spends 659 seconds on a one-time kernel warm-up, its times are client wall-clock, and its output text is different. R48 ran its own 128K/cache 13 profile; its gate peak includes the 110K needle run, and after the 2000-token check it sits at 19.62 GB Commit and 4.01 GB Available. CPU for Janas and R48 comes from monitor CPU time over 22 logical cores; for inferzero it comes from 3-second Windows CPU sampling over its warm short-decode windows. Memory comes from the same machine's fuse sampler; startup Commit is the snapshot after preload. Raw runs and the full regression are in `rounds/REPORT-20261226-R48.md` of my local work repo.
+
+## Acknowledgements
+
+Thanks to Maurizio "camauri" Cammalleri for Janas and the prabanta-dev/janas project, and to the inferzero authors for the prefill work used here. This fork is independent and is not affiliated with or endorsed by either project.
 
 [![Platform: Linux and Windows on x86-64 and ARM64 | macOS on Apple Silicon](https://img.shields.io/badge/platform-Linux%20%26%20Windows%20x86--64%2FARM64%20%7C%20macOS%20Apple%20Silicon-lightgrey.svg)]() [![LinkedIn](https://img.shields.io/badge/LinkedIn-Maurizio%20Cammalleri-0077B5?logo=linkedin)](https://www.linkedin.com/in/maurizio-cammalleri-80a89a11/) [![Substack](https://img.shields.io/badge/Substack-Maurizio%20Cammalleri-FF6719?logo=substack)](https://cammalleri.substack.com/)
 

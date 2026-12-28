@@ -368,6 +368,11 @@ struct janas_llm_session {
     float draft_min_conf; /* adaptive chain cutoff, 0: planner alone */
     int draft_conf_set;
     int draft_chain_k;
+    /* sampled MTP: the chain cutoff follows how many drafts lately survive;
+       greedy keeps the fixed 0.7 / 4 so its output does not move */
+    float draft_acc_ewma;
+    int draft_acc_seen;
+    int draft_conf_fixed, draft_chain_fixed, draft_adapt;
     int rt_ready; /* the last CPU decode pass read no experts from disk:
                      the next one may run at the realtime class (R58/R59) */
     int sampled_mtp; /* JANAS_MTP_SAMPLED: sampled proposal and verification */
@@ -1047,6 +1052,8 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
        context as they are now (the drafts' odds are kept) */
     memset(s->pl.t, 0, sizeof(s->pl.t));
     s->pl.chain = 0;
+    s->draft_acc_ewma = 0.0f;
+    s->draft_acc_seen = 0;
     memcpy(s->hist + s->n, tokens, n * sizeof(int32_t));
     s->n += n;
     s->ret = s->n;
@@ -1072,18 +1079,50 @@ static float adaptive_draft_conf(struct janas_llm_session *s)
         const char *e = getenv("JANAS_DRAFT_MIN_CONF");
         if (!e || !*e)
             e = getenv("BLOCKSPEC_DRAFT_MIN_CONF");
-        float mc = e && *e ? (float)atof(e) : 0.7f;
+        int fixed = e && *e;
+        float mc = fixed ? (float)atof(e) : 0.7f;
         if (!(mc > 0.0f))
             mc = 0.0f;
         s->draft_min_conf = mc;
         int lim = 4;
         const char *ck = getenv("JANAS_DRAFT_CHAIN_K");
-        if (ck && atoi(ck) > 0)
+        int fixed_k = ck && atoi(ck) > 0;
+        if (fixed_k)
             lim = atoi(ck);
         s->draft_chain_k = lim > 0 ? lim : 4;
+        const char *ad = getenv("JANAS_DRAFT_ADAPT");
+        s->draft_adapt = !ad || !*ad ? 1 : atoi(ad) != 0;
+        s->draft_conf_fixed = fixed;
+        s->draft_chain_fixed = fixed_k;
         s->draft_conf_set = 1;
     }
-    return s->draft_min_conf;
+    if (!s->draft_adapt || s->draft_conf_fixed ||
+        s->o.temperature <= 0.05f || s->draft_acc_seen < 4)
+        return s->draft_min_conf;
+    /* Sampling only: with a high recent acceptance the longer chain is
+       worth verifying (lower cutoff, at most the usual 4 drafts); with low
+       acceptance stop sooner so a failed block reads fewer experts. */
+    float a = s->draft_acc_ewma;
+    if (a >= 0.65f) {
+        float t = (a - 0.65f) / 0.25f;
+        if (t > 1.0f)
+            t = 1.0f;
+        return 0.70f - 0.20f * t;
+    }
+    float t = (0.65f - a) / 0.20f;
+    if (t > 1.0f)
+        t = 1.0f;
+    return 0.70f + 0.12f * t;
+}
+
+static int adaptive_draft_chain_k(struct janas_llm_session *s)
+{
+    int k = s->draft_chain_k;
+    if (s->draft_adapt && !s->draft_chain_fixed &&
+        s->o.temperature > 0.05f && s->draft_acc_seen >= 4 &&
+        s->draft_acc_ewma < 0.45f && k > 3)
+        k = 3;
+    return k;
 }
 
 /* an MTP block's rows after each block of a group
@@ -1291,8 +1330,9 @@ static int session_decode(struct janas_llm_session *s, int32_t *token)
                                                   : 0.0f;
     int adaptive = adaptive_conf > 0.0f;
     int chain_k = drafts_cap(m, o->spec_k);
-    if (adaptive && chain_k > s->draft_chain_k)
-        chain_k = s->draft_chain_k;
+    int adapt_k = adaptive ? adaptive_draft_chain_k(s) : 0;
+    if (adaptive && chain_k > adapt_k)
+        chain_k = adapt_k;
     int32_t block[MAX_SPEC_K + 1];
     block[0] = s->hist[pos];
     int nd = 0;
@@ -1447,6 +1487,15 @@ static int session_decode(struct janas_llm_session *s, int32_t *token)
     s->n_kv = pos + (uint32_t)acc + 1;
     s->st.new_tokens += (uint32_t)acc + 1;
     int settling_now = janas_llm_model_settling(s->m);
+    if (nd > 0 && !settling_now) {
+        float frac = (float)acc / (float)nd;
+        if (s->draft_acc_seen == 0)
+            s->draft_acc_ewma = frac;
+        else
+            s->draft_acc_ewma = 0.9f * s->draft_acc_ewma + 0.1f * frac;
+        if (s->draft_acc_seen < 1000000)
+            s->draft_acc_seen++;
+    }
     for (int i = 0; i < nd; i++) {
         s->st.pos_tried[i]++;
         s->st.pos_won[i] += i < acc;

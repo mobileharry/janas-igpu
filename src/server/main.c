@@ -33,6 +33,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Fill the expert cache before the port answers: a request sent while the
+   saved experts still load competes with that read and misses the cache. */
+static void warm_experts_before_serving(janas_llm *llm)
+{
+    int64_t done = 0, total = 0;
+    if (!llm || janas_llm_preload(llm, &done, &total) != JANAS_LLM_OK ||
+        total <= 0 || done >= total)
+        return;
+    fprintf(stderr, "janas-server: warming experts %lld/%lld...\n",
+            (long long)done, (long long)total);
+    int last = -1;
+    for (;;) {
+        usleep(250000);
+        if (janas_llm_preload(llm, &done, &total) != JANAS_LLM_OK)
+            break;
+        int pct = total > 0 ? (int)(done * 100 / total) : 100;
+        if (pct / 10 != last / 10) {
+            fprintf(stderr, "janas-server: warming experts %lld/%lld (%d%%)\n",
+                    (long long)done, (long long)total, pct);
+            last = pct;
+        }
+        if (total <= 0 || done >= total)
+            break;
+    }
+    fprintf(stderr, "janas-server: experts ready %lld/%lld\n",
+            (long long)done, (long long)total);
+}
+
 static void usage(FILE *f)
 {
     fprintf(
@@ -731,6 +759,7 @@ int main(int argc, char **argv)
         srv_store_free(s.store);
         return 1;
     }
+    warm_experts_before_serving(srv_engine_llm(s.engine));
     if (srv_containers_start(&s) != 0)
         fprintf(stderr, "janas-server: code_interpreter is off: %s\n",
                 srv_containers_off());

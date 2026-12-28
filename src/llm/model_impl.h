@@ -90,8 +90,13 @@ struct layer {
        f32) */
     const struct janas_jns_tensor *hc_norm[2], *hc_down[2], *hc_up[2],
         *hc_inject[2];
+    /* blockspec decode: BSQ4Dense copies for the CPU path (model_hc.c
+       janas_m_hc_cpu_dense), the GPU token path keeps the tensors above */
+    const struct janas_jns_tensor *cpu_hc_down[2], *cpu_hc_up[2],
+        *cpu_hc_inject[2];
     const struct janas_jns_tensor *ng_key, *ng_value, *ng_nkey, *ng_nquery,
         *ng_nconv;
+    const struct janas_jns_tensor *cpu_ng_key, *cpu_ng_value;
     float *ng_conv;
     /* qwen4exp's sparse attention (model_qsa.c): the indexer's query and key
        projections (bf16) and their norms */
@@ -499,6 +504,8 @@ struct janas_llm_model {
      */
     uint8_t *dh_w, *dh_in; /* rows; per token id: 1 if in the head */
     int dh_panels;         /* dh_src in PTQ1_P's panels: rows as PTQ1_0 */
+    int dh_type;           /* the draft head rows' quant type */
+    int dh_ext;            /* fixed vocabulary from a BSDH file */
     const uint8_t *dh_src; /* the full head the rows come from */
     int32_t *dh_ids;
     uint32_t dh_n, dh_cap;
@@ -660,10 +667,21 @@ struct janas_llm_model {
     uint32_t hc_n, hc_rank;
     float *hc_res, *hc_xn, *hc_lo, *hc_gate, *hc_inj;
     const struct janas_jns_tensor *hco_norm, *hco_down, *hco_up;
+    const struct janas_jns_tensor *cpu_hco_down, *cpu_hco_up;
+    /* CPU BSQ4Dense copies of the stream-mix and n-gram matrices: one
+       buffer, synthetic tensor headers into it (type JANAS_BSQ4_DENSE) */
+    uint8_t *cpu_dense;
+    size_t cpu_dense_bytes;
+    struct janas_jns_tensor *cpu_dense_t;
+    uint32_t n_cpu_dense;
+    /* the input row of the fused down+inject product: (rank + hc_n) floats
+       each, blk rows */
+    float *hc_li;
     /* the inputs of the mixes' quantized matrices (an MTP block's), in Q8_K
        (blk x hc_n x d_model / 256); its MTP block's final mix */
     struct janas_block_q8k *hc_q;
     const struct janas_jns_tensor *mtp_hco_norm, *mtp_hco_down, *mtp_hco_up;
+    const struct janas_jns_tensor *cpu_mtp_hco_down, *cpu_mtp_hco_up;
     /* its n-gram embeddings: the layer (n_layer: none), the longest n-gram,
        heads per length and a head's numbers (a row of the table), the
        conv's kernel (its dilation is the longest n-gram), the hash's
@@ -1128,6 +1146,7 @@ void janas_m_hc_seq_free(struct janas_seq *s);
 /* the mixes' BF16 matrices quantized in place as JANAS_HC_MIX asks, once
    the resident region is read (model_hc_quant.c): 0, or -1 with err */
 int janas_m_hc_requant(struct janas_llm_model *m, char *err, size_t err_len);
+int janas_m_hc_cpu_dense(struct janas_llm_model *m, char *err, size_t err_len);
 void janas_m_hc_free(struct janas_llm_model *m);
 int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
                       uint32_t n, uint32_t pos0);

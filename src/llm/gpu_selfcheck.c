@@ -59,7 +59,8 @@ static const struct kind {
     {JANAS_Q2_K, 84, 84, 80, 82, 0},    {JANAS_IQ2_XXS, 66, 66, 0, -1, 0},
     {JANAS_IQ2_XS, 74, 74, 0, -1, 0},   {JANAS_IQ2_S, 82, 82, 0, -1, 0},
     {JANAS_IQ3_XXS, 98, 98, 0, -1, 0},  {JANAS_IQ1_S, 50, 50, 0, -1, 0},
-    {JANAS_IQ1_M, 56, 56, -2, -1, 0},   {JANAS_PTQ1_P, 56, 224, -3, -1, 0}};
+    {JANAS_IQ1_M, 56, 56, -2, -1, 0},   {JANAS_PTQ1_P, 56, 224, -3, -1, 0},
+    {JANAS_BSQ4_DENSE, 160, 160, 0, -1, 0}};
 enum { N_KINDS = sizeof(kinds) / sizeof(kinds[0]) };
 
 /* vector counts: one (the row shaders, or the one-vector ones), 2 and 3
@@ -84,6 +85,17 @@ static void fill(const struct kind *k, uint8_t *w, size_t bytes)
     for (size_t i = 0; i < bytes; i++)
         w[i] = (uint8_t)rnd();
     for (size_t b = 0; b + k->step <= bytes; b += k->step) {
+        if (k->type == JANAS_BSQ4_DENSE) {
+            for (int g = 0; g < 8; g++) {
+                uint16_t s =
+                    janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-6f);
+                uint16_t m =
+                    janas_fp32_to_fp16(-0.01f + (rnd() % 1000) * 2e-5f);
+                memcpy(w + b + 2 * g, &s, 2);
+                memcpy(w + b + 16 + 2 * g, &m, 2);
+            }
+            continue;
+        }
         uint16_t d = janas_fp32_to_fp16(0.0005f + (rnd() % 1000) * 1e-6f);
         if (k->type == JANAS_MXFP4) {
             w[b] = (uint8_t)(118 + rnd() % 8);
@@ -491,6 +503,8 @@ static const char *type_name(int type)
         return "IQ1_S";
     case JANAS_IQ1_M:
         return "IQ1_M";
+    case JANAS_BSQ4_DENSE:
+        return "BSQ4DENSE";
     }
     return "?";
 }

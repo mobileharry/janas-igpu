@@ -360,6 +360,33 @@ struct janas_block_q8k {
     int16_t bsums2[JANAS_QK / 32];
 };
 
+/*
+ * BSQ4Dense (type 1004, blockspec): 256 weights in 160 bytes, eight groups
+ * of 32 with an affine scale and min each (fp16). The codes are four bits
+ * (0-15); group g's sixteen nibble bytes are transposed into four 32-byte
+ * chunks (one per four bytes of each group), low nibbles weights 0-15 and
+ * high nibbles weights 16-31, so a 256-bit load holds four weights of all
+ * eight groups. This is the decode layout blockspec's CPU kernels read.
+ */
+struct janas_block_bsq4 {
+    uint16_t s[8];      /* fp16 scales, groups 0-7 */
+    uint16_t m[8];      /* fp16 mins, groups 0-7 */
+    uint8_t qs[4][8][4]; /* [chunk][group][4]: low nibble j, high nibble j+16 */
+};
+_Static_assert(sizeof(struct janas_block_bsq4) == 160, "bsq4 block size");
+
+/*
+ * BSQ4G128 (type 1005, blockspec compact draft head): 256 weights in two
+ * groups of 128, each with an fp16 scale and min then 64 nibble bytes
+ * (low nibbles weights 0-31 and 64-95, high nibbles 32-63 and 96-127).
+ * 68 bytes a group, 136 for the 256-weight R48 block.
+ */
+struct janas_block_bsq4g128 {
+    uint8_t g[2][68]; /* per group: s, m (fp16 LE), then 64 packed bytes */
+};
+_Static_assert(sizeof(struct janas_block_bsq4g128) == 136,
+               "bsq4g128 block size");
+
 _Static_assert(sizeof(struct janas_block_q4k) == 144, "q4k block size");
 _Static_assert(sizeof(struct janas_block_q6k) == 210, "q6k block size");
 _Static_assert(sizeof(struct janas_block_q6kp) == 82, "q6kp block size");
@@ -414,6 +441,10 @@ enum janas_qtype {
     JANAS_NVFP4 = 40,   /* 4 blocks of 64, 144 bytes */
     JANAS_Q2_0 = 42,    /* 4 blocks of 64, 72 bytes */
     JANAS_PTQ1_0 = 143, /* PrismML's: 2 blocks of 128, 56 bytes */
+    /* blockspec's dense/output format: 256 weights in 160 bytes */
+    JANAS_BSQ4_DENSE = 1004,
+    /* blockspec's compact draft-head format: two 128-weight groups, 136B */
+    JANAS_BSQ4_G128 = 1005,
     /* Janas' own, outside the GGUF numbering: the high plane of a Q6_K row
        cut into bit planes. Its block size counts that plane alone; the other
        two are JANAS_Q6KP_PLANE bytes each and are passed separately. */
@@ -536,6 +567,18 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                           size_t nv, size_t nb, size_t rows, float *y,
                           size_t y_stride);
 
+/* BSQ4Dense with the activations transformed once for all nv <= 8 vectors:
+   bytes needed (0 where the kernels are not available), the transform, and
+   the rows product against it (y[r + v * y_stride], same bits as
+   janas_dot_multi_rows). */
+size_t janas_bsq4_xt_bytes(size_t nv, size_t nb);
+void janas_bsq4_xt_make(const struct janas_block_q8k *x, size_t x_stride,
+                        size_t nv, size_t nb, uint8_t *xt);
+void janas_bsq4_rows_xt(const void *w, size_t row_bytes,
+                        const struct janas_block_q8k *x, size_t x_stride,
+                        const uint8_t *xt, size_t nv, size_t nb, size_t rows,
+                        float *y, size_t y_stride);
+
 /* Float helpers, AVX2 when available: dot product and y += a * x. */
 float janas_dot_f32(const float *a, const float *b, size_t n);
 void janas_axpy_f32(float *y, float a, const float *x, size_t n);
@@ -556,6 +599,12 @@ uint16_t janas_fp32_to_fp16(float f);
    NaN), which no model's weights have. */
 int janas_mxfp4_to_q8_0(const uint8_t *in, struct janas_block_q8_0 *out,
                         size_t n, size_t *tiny);
+
+/* One row of n floats (n a multiple of 256) into BSQ4Dense superblocks as
+   blockspec's QuantizeRowBSQ makes them: eight groups of 32, fp16 scale and
+   min fitted by blockspec's clipped-range search and two least-squares
+   steps, four-bit codes transposed as struct janas_block_bsq4. */
+void janas_bsq4_dense_quantize_row(const float *src, uint8_t *dst, size_t n);
 
 /* Quantizes n floats (n multiple of JANAS_QK) into n / JANAS_QK blocks. */
 void janas_q8k_quantize(const float *x, struct janas_block_q8k *y, size_t n);

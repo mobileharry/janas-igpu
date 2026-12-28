@@ -113,7 +113,7 @@ EXE=""
 # and Vulkan headers (build.bat starts it): the same build as from Linux,
 # with the compilers of the shell
 case "$(uname -s)" in
-MINGW64_NT* | UCRT64_NT*)
+MINGW64_NT* | UCRT64_NT* | MSYS_NT*)
     JANAS_OS=windows
     CC="${CC:-gcc}"
     AR="${AR:-ar}"

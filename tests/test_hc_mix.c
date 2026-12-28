@@ -27,6 +27,8 @@ int main(void)
 {
     check(janas_gt_hc_kind(30) == 1, "bf16 (type 30) is kind 1");
     check(janas_gt_hc_kind(JANAS_Q8_0) == 2, "Q8_0 is kind 2");
+    check(janas_gt_hc_kind(JANAS_BSQ4_DENSE) == 3,
+          "BSQ4Dense is kind 3");
     check(janas_gt_hc_kind(JANAS_Q4_K) == 0, "Q4_K is not a mix kind");
     check(janas_gt_hc_kind(0) == 0, "untyped is not a mix kind");
     check(janas_gt_hc_bytes(1, 256, 8192) == (size_t)256 * 8192 * 2,
@@ -41,8 +43,16 @@ int main(void)
           "Q8_0 inject is rows x cols/32 x 34");
     check(janas_gt_hc_bytes(2, 4, 8191) == 0,
           "Q8_0 cols not a multiple of 32 is refused");
+    check(janas_gt_hc_bytes(3, 256, 8192) == (size_t)256 * (8192 / 256) * 160,
+          "BSQ4Dense down is rows x cols/256 x 160");
+    check(janas_gt_hc_bytes(3, 8192, 256) == (size_t)8192 * 160,
+          "BSQ4Dense up is rows x 160");
+    check(janas_gt_hc_bytes(3, 4, 8192) == (size_t)4 * (8192 / 256) * 160,
+          "BSQ4Dense inject is rows x cols/256 x 160");
+    check(janas_gt_hc_bytes(3, 4, 8191) == 0,
+          "BSQ4Dense cols not a multiple of 256 is refused");
     check(janas_gt_hc_bytes(0, 256, 8192) == 0, "unknown kind has no bytes");
-    check(janas_gt_hc_bytes(3, 256, 8192) == 0, "bad kind has no bytes");
+    check(janas_gt_hc_bytes(4, 256, 8192) == 0, "bad kind has no bytes");
     printf("test_hc_mix: %d checks, %s\n", checks, fail ? "FAILED" : "ok");
     return fail;
 }

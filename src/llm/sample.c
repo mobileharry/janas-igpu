@@ -9,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 #include "jmath.h"
 
 struct cand {
@@ -202,8 +206,44 @@ static uint64_t splitmix64(uint64_t *x)
     return z ^ (z >> 31);
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx2"))) static int32_t argmax_avx2(const float *v,
+                                                          uint32_t n)
+{
+    uint32_t b = 0;
+    float best = v[0];
+    uint32_t i = 1;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 x = _mm256_loadu_ps(v + i);
+        const __m256 gt = _mm256_cmp_ps(x, _mm256_set1_ps(best), _CMP_GT_OQ);
+        if (_mm256_movemask_ps(gt)) {
+            _Alignas(32) float t[8];
+            _mm256_store_ps(t, x);
+            for (int j = 0; j < 8; j++)
+                if (t[j] > best) {
+                    best = t[j];
+                    b = i + (uint32_t)j;
+                }
+        }
+    }
+    for (; i < n; i++)
+        if (v[i] > best) {
+            best = v[i];
+            b = i;
+        }
+    return (int32_t)b;
+}
+#endif
+
 static int32_t argmax(const float *v, uint32_t n)
 {
+#if defined(__x86_64__)
+    static int use_avx2 = -1;
+    if (use_avx2 < 0)
+        use_avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+    if (use_avx2)
+        return argmax_avx2(v, n);
+#endif
     uint32_t b = 0;
     for (uint32_t i = 1; i < n; i++)
         if (v[i] > v[b])

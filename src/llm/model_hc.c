@@ -298,6 +298,144 @@ int janas_m_hc_layer_load(struct janas_llm_model *m, const struct janas_jns *j,
     return 0;
 }
 
+/* ------------------------------------------------- blockspec CPU copies */
+
+struct sd_item {
+    const struct janas_jns_tensor *src;
+    const struct janas_jns_tensor **slot;
+};
+
+static int sd_add(struct sd_item *items, uint32_t *n, uint32_t cap,
+                  const struct janas_jns_tensor *src,
+                  const struct janas_jns_tensor **slot)
+{
+    if (!src || !slot || src->n_dims < 2 ||
+        src->type == JANAS_BSQ4_DENSE)
+        return 0;
+    const uint64_t cols = src->dims[0], rows = src->dims[1];
+    if (rows == 0 || cols == 0 || cols % 256 != 0)
+        return 0;
+    if (src->type == 30) {
+        if (src->bytes != cols * rows * 2)
+            return 0;
+    } else {
+        size_t rb = janas_qtype_row_bytes((int)src->type, cols);
+        if (!rb || (uint64_t)rb * rows != src->bytes)
+            return 0;
+    }
+    if (*n >= cap)
+        return 0;
+    items[*n] = (struct sd_item){.src = src, .slot = slot};
+    (*n)++;
+    return 1;
+}
+
+static void sd_dequant_row(const struct janas_jns_tensor *t,
+                           const uint8_t *row, float *f, uint64_t cols)
+{
+    if (t->type == 30) {
+        const uint16_t *h = (const uint16_t *)row;
+        for (uint64_t i = 0; i < cols; i++)
+            f[i] = janas_u2f((uint32_t)h[i] << 16);
+        return;
+    }
+    janas_dequantize((int)t->type, row, f, cols);
+}
+
+/* Blockspec decode's dense formats: the stream mixes (down+inject and up),
+   the output mix, the MTP block's mixes and the n-gram key/value matrices
+   are copied to BSQ4Dense for the CPU path, the source-format tensors stay
+   for the GPU token path and the NPU. Returns 0 or -1. */
+int janas_m_hc_cpu_dense(struct janas_llm_model *m, char *err, size_t err_len)
+{
+    const char *e = getenv("JANAS_CPU_DENSE");
+    if (e && atoi(e) == 0)
+        return 0;
+    uint32_t cap = m->n_layer * 6 + 16, n = 0;
+    struct sd_item *items = calloc(cap, sizeof(*items));
+    if (!items) {
+        snprintf(err, err_len, "out of memory for the CPU dense copies");
+        return -1;
+    }
+    for (uint32_t l = 0; l < m->n_layer; l++) {
+        struct layer *ly = &m->layers[l];
+        for (int p = 0; p < 2; p++) {
+            sd_add(items, &n, cap, ly->hc_down[p], &ly->cpu_hc_down[p]);
+            sd_add(items, &n, cap, ly->hc_inject[p], &ly->cpu_hc_inject[p]);
+            sd_add(items, &n, cap, ly->hc_up[p], &ly->cpu_hc_up[p]);
+        }
+        if (l == m->ng_layer) {
+            sd_add(items, &n, cap, ly->ng_key, &ly->cpu_ng_key);
+            sd_add(items, &n, cap, ly->ng_value, &ly->cpu_ng_value);
+        }
+    }
+    if (m->mtp) {
+        struct layer *ly = &m->mtp_layer;
+        for (int p = 0; p < 2; p++) {
+            sd_add(items, &n, cap, ly->hc_down[p], &ly->cpu_hc_down[p]);
+            sd_add(items, &n, cap, ly->hc_inject[p], &ly->cpu_hc_inject[p]);
+            sd_add(items, &n, cap, ly->hc_up[p], &ly->cpu_hc_up[p]);
+        }
+        sd_add(items, &n, cap, m->mtp_hco_down, &m->cpu_mtp_hco_down);
+        sd_add(items, &n, cap, m->mtp_hco_up, &m->cpu_mtp_hco_up);
+    }
+    sd_add(items, &n, cap, m->hco_down, &m->cpu_hco_down);
+    sd_add(items, &n, cap, m->hco_up, &m->cpu_hco_up);
+    if (n == 0) {
+        free(items);
+        return 0;
+    }
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct janas_jns_tensor *s = items[i].src;
+        total += s->dims[1] * (s->dims[0] / 256) * 160;
+    }
+    m->cpu_dense = janas_aligned_alloc(64, total ? total : 64);
+    m->cpu_dense_t = calloc(n, sizeof(*m->cpu_dense_t));
+    if (!m->cpu_dense || !m->cpu_dense_t) {
+        free(items);
+        snprintf(err, err_len, "out of memory for the CPU dense copies");
+        return -1;
+    }
+    m->cpu_dense_bytes = total;
+    uint64_t cursor = 0;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const struct janas_jns_tensor *s = items[i].src;
+        const uint64_t cols = s->dims[0], rows = s->dims[1];
+        const size_t src_rb = (size_t)(s->bytes / rows);
+        const size_t dst_rb = (size_t)(cols / 256) * 160;
+        float *f = malloc((size_t)cols * sizeof(float));
+        if (!f) {
+            free(items);
+            snprintf(err, err_len, "out of memory for the CPU dense copies");
+            return -1;
+        }
+        const uint8_t *base = data(m, s);
+        uint8_t *dst = m->cpu_dense + cursor;
+        for (uint64_t r = 0; r < rows; r++) {
+            sd_dequant_row(s, base + (size_t)r * src_rb, f, cols);
+            janas_bsq4_dense_quantize_row(f, dst + (size_t)r * dst_rb, cols);
+        }
+        free(f);
+        struct janas_jns_tensor *t = &m->cpu_dense_t[k];
+        memset(t, 0, sizeof(*t));
+        snprintf(t->name, sizeof(t->name), "%.63s", s->name);
+        t->type = JANAS_BSQ4_DENSE;
+        t->n_dims = 2;
+        t->dims[0] = cols;
+        t->dims[1] = rows;
+        t->offset = cursor;
+        t->bytes = rows * dst_rb;
+        *items[i].slot = t;
+        k++;
+        cursor += rows * dst_rb;
+    }
+    m->n_cpu_dense = k;
+    free(items);
+    return 0;
+}
+
 /* The buffers of a block of blk tokens; the rings hold the conv's history
    and the tokens' contexts for a block and what comes before it. */
 int janas_m_hc_seq_alloc(struct janas_llm_model *m, struct janas_seq *s)
@@ -333,8 +471,10 @@ int janas_m_hc_alloc(struct janas_llm_model *m, char *err, size_t err_len)
     m->hc_gate = janas_m_out_alloc(m, B * hd * sizeof(float));
     m->hc_inj = janas_m_out_alloc(m, B * m->hc_n * sizeof(float));
     m->hc_q = malloc(B * hd / JANAS_QK * sizeof(*m->hc_q));
+    m->hc_li = janas_aligned_alloc(64, B * (m->hc_rank + m->hc_n) *
+                                           sizeof(float));
     if (!m->hc_res || !m->hc_xn || !m->hc_lo || !m->hc_gate || !m->hc_inj ||
-        !m->hc_q) {
+        !m->hc_q || !m->hc_li) {
         snprintf(err, err_len, "out of memory");
         return -1;
     }
@@ -377,6 +517,9 @@ void janas_m_hc_free(struct janas_llm_model *m)
     }
     janas_aligned_free(m->hc_res);
     free(m->hc_q);
+    janas_aligned_free(m->hc_li);
+    janas_aligned_free(m->cpu_dense);
+    free(m->cpu_dense_t);
 
     janas_aligned_free(m->hc_xn);
     janas_aligned_free(m->hc_lo);
@@ -405,6 +548,19 @@ static int plain_quantized(const struct janas_llm_model *m,
              m->hc_quant[0]);
 }
 
+/* The weight bytes of a source tensor, or of its CPU BSQ4Dense copy when
+   t is one of m->cpu_dense_t. */
+static const void *hc_data(const struct janas_llm_model *m,
+                           const struct janas_jns_tensor *t)
+{
+    const uintptr_t p = (uintptr_t)t,
+                  a = (uintptr_t)m->cpu_dense_t,
+                  b = a + (uintptr_t)m->n_cpu_dense * sizeof(*m->cpu_dense_t);
+    if (a && p >= a && p < b)
+        return m->cpu_dense + t->offset;
+    return data(m, t);
+}
+
 /* y (n rows of t's rows) = scale t x (n rows of t's columns): bf16 on x at
    bf16 (xb), or a quantized matrix on x in Q8_K (q) */
 static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
@@ -413,12 +569,12 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
 {
     uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
     if (t->type == 30) {
-        janas_m_bf16_product(m, data(m, t), xb, y, rows, cols, n, scale);
+        janas_m_bf16_product(m, hc_data(m, t), xb, y, rows, cols, n, scale);
         return;
     }
     /* LookAtMyQuant's (lamq.h): on the floats themselves */
     if (t->type == JANAS_LAMQ) {
-        janas_lamq_matvec(data(m, t), m->compute, x, y, n);
+        janas_lamq_matvec(hc_data(m, t), m->compute, x, y, n);
         if (scale != 1.0f)
             for (size_t i = 0; i < (size_t)n * rows; i++)
                 y[i] *= scale;
@@ -428,7 +584,7 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
        at bf16 still, not quantized */
     if (t->reserved == JANAS_TENSOR_FLOAT_IN && t->type == JANAS_Q8_0 &&
         m->hc_quant[0]) {
-        janas_m_q8w_product(m, data(m, t), xb, y, rows, cols, n, scale);
+        janas_m_q8w_product(m, hc_data(m, t), xb, y, rows, cols, n, scale);
         return;
     }
     /* a width no multiple of 256 (the gates' rank, 320, in an MTP block's
@@ -450,7 +606,7 @@ static void product(struct janas_llm_model *m, const struct janas_jns_tensor *t,
         janas_q8k_quantize(pad, q + j * nb + nb - 1, JANAS_QK);
     }
     struct janas_matvec_task tk = {.type = (int)t->type,
-                                   .w = data(m, t),
+                                   .w = hc_data(m, t),
                                    .x = q,
                                    .y = y,
                                    .rows = rows,
@@ -474,6 +630,9 @@ struct hc_job {
     struct janas_llm_model *m;
     const float *w; /* a norm's weights, hc_n x d_model */
     uint32_t first, n;
+    int no_bf16; /* the BSQ4Dense shadows read the floats, not xb */
+    int q_quant; /* quantize each normalized stream into m->hc_q */
+    uint32_t q_row_blocks;
 };
 
 /* each stream normalized with its own weights, then the copy at bf16; a
@@ -491,7 +650,16 @@ static void norm_worker(void *arg, int tid, int n_threads)
         size_t o = (size_t)i * dm; /* token i / hc, stream i % hc */
         rms_norm(m->hc_xn + o, m->hc_res + o, t->w + (i % hc) * dm,
                  (uint32_t)dm, m->eps);
-        to_bf16(m->hc_xn + o, xb + o, dm);
+        if (t->q_quant) {
+            uint32_t j = i / hc, c = i % hc;
+            janas_q8k_quantize(
+                m->hc_xn + o,
+                m->hc_q + (size_t)j * t->q_row_blocks +
+                    (size_t)c * (dm / JANAS_QK),
+                (uint32_t)dm);
+        }
+        if (!t->no_bf16)
+            to_bf16(m->hc_xn + o, xb + o, dm);
     }
 }
 
@@ -595,6 +763,29 @@ static void silu_worker(void *arg, int tid, int n_threads)
     }
 }
 
+/* Blockspec's HcMixBlock: one thread a token's SiLU and the Q8_K
+   quantization of its low-rank row, instead of SiLU on the pool then a
+   serial quantization in product(). */
+struct hc_silu_q_job {
+    float *lo;
+    struct janas_block_q8k *q;
+    uint32_t k, r;
+    size_t nb;
+};
+
+static void silu_quant_worker(void *arg, int tid, int n_threads)
+{
+    struct hc_silu_q_job *j = arg;
+    for (uint32_t t = (uint32_t)tid; t < j->k; t += (uint32_t)n_threads) {
+        float *row = j->lo + (size_t)t * j->r;
+        for (uint32_t i = 0; i < j->r; i++) {
+            float v = row[i];
+            row[i] = v / (1.0f + janas_expf(-v));
+        }
+        janas_q8k_quantize(row, j->q + (size_t)t * j->nb, j->r);
+    }
+}
+
 /*
  * A mix of the block's streams, tokens first .. n - 1: the sublayer's input
  * in xn (and xq), inject (NULL: none, the last mix) in hc_inj.
@@ -602,32 +793,116 @@ static void silu_worker(void *arg, int tid, int n_threads)
 static void
 hc_mix(struct janas_llm_model *m, const struct janas_jns_tensor *norm,
        const struct janas_jns_tensor *down, const struct janas_jns_tensor *up,
-       const struct janas_jns_tensor *inject, uint32_t first, uint32_t n)
+       const struct janas_jns_tensor *inject, const struct janas_jns_tensor *cdown,
+       const struct janas_jns_tensor *cup, const struct janas_jns_tensor *cinject,
+       uint32_t first, uint32_t n)
 {
     double t0 = now();
     size_t hd = (size_t)m->hc_n * m->d_model, r = m->hc_rank, k = n - first;
-    struct hc_job t = {.m = m, .w = f32(m, norm), .first = first, .n = n};
+    const struct janas_jns_tensor *edown = cdown ? cdown : down;
+    const struct janas_jns_tensor *eup = cup ? cup : up;
+    const struct janas_jns_tensor *einject = cinject ? cinject : inject;
+    const int bsq = edown && edown->type == JANAS_BSQ4_DENSE && eup &&
+                    eup->type == JANAS_BSQ4_DENSE &&
+                    (!einject || einject->type == JANAS_BSQ4_DENSE) &&
+                    m->d_model % JANAS_QK == 0 && hd % JANAS_QK == 0 &&
+                    r % JANAS_QK == 0;
+    cdown = bsq ? edown : NULL;
+    cup = bsq ? eup : NULL;
+    cinject = bsq ? einject : NULL;
+    struct hc_job t = {.m = m,
+                       .w = f32(m, norm),
+                       .first = first,
+                       .n = n,
+                       .no_bf16 = bsq,
+                       .q_quant = bsq,
+                       .q_row_blocks = (uint32_t)(hd / JANAS_QK)};
     if ((size_t)k * m->hc_n < 2)
         norm_worker(&t, 0, 1);
     else
         janas_pool_run(m->compute, norm_worker, &t);
     /* each product on the inputs at bf16 for a bf16 matrix (the trunk's),
        in Q8_K for a quantized one (an MTP block's), as llama.cpp gives
-       them */
+       them; the BSQ4Dense copies read the floats quantized once */
     const float *x = m->hc_xn + first * hd;
     const float *xb = m->hc_xn + (size_t)m->blk * hd + first * hd;
     float *lo = m->hc_lo + first * r, *lob = m->hc_lo + (size_t)m->blk * r;
-    product(m, down, x, xb, m->hc_q, lo, (uint32_t)k, 1.0f / (float)m->hc_n);
-    {
+    int fused_inj = 0;
+    struct janas_block_q8k *qx = m->hc_q + (size_t)first * (hd / JANAS_QK);
+    const uint8_t *cdp = bsq ? hc_data(m, cdown) : NULL,
+                  *cip = bsq && cinject ? hc_data(m, cinject) : NULL;
+    if (bsq && inject &&
+        (cip == cdp + cdown->bytes ||
+         cinject->offset == cdown->offset + cdown->bytes)) {
+        const uint32_t rr = (uint32_t)(r + m->hc_n);
+        struct janas_matvec_task tk = {.type = JANAS_BSQ4_DENSE,
+                                       .w = cdp,
+                                       .x = qx,
+                                       .y = m->hc_li,
+                                       .rows = rr,
+                                       .cols = hd,
+                                       .n_vec = (uint32_t)k,
+                                       .x_stride = hd / JANAS_QK};
+        janas_m_products(m, janas_m_gpu(m, 0), &tk, 1);
+        const float inv = 1.0f / (float)m->hc_n;
+        for (uint32_t j = 0; j < k; j++) {
+            const float *row = m->hc_li + (size_t)j * rr;
+            float *lod = lo + (size_t)j * r;
+            for (size_t i = 0; i < r; i++)
+                lod[i] = row[i] * inv;
+            float *ij = m->hc_inj + (size_t)(first + j) * m->hc_n;
+            for (uint32_t i = 0; i < m->hc_n; i++)
+                ij[i] = row[r + i];
+        }
+        fused_inj = 1;
+    } else if (bsq) {
+        struct janas_matvec_task td = {.type = JANAS_BSQ4_DENSE,
+                                       .w = cdp,
+                                       .x = qx,
+                                       .y = lo,
+                                       .rows = r,
+                                       .cols = hd,
+                                       .n_vec = (uint32_t)k,
+                                       .x_stride = hd / JANAS_QK};
+        janas_m_products(m, janas_m_gpu(m, 0), &td, 1);
+        const float inv = 1.0f / (float)m->hc_n;
+        for (size_t i = 0; i < (size_t)k * r; i++)
+            lo[i] *= inv;
+    } else
+        product(m, cdown ? cdown : down, x, xb, m->hc_q, lo, (uint32_t)k,
+                1.0f / (float)m->hc_n);
+    if (bsq) {
+        struct hc_silu_q_job sq = {.lo = lo,
+                                   .q = qx,
+                                   .k = (uint32_t)k,
+                                   .r = (uint32_t)r,
+                                   .nb = r / JANAS_QK};
+        if (k >= 2 && m->compute)
+            janas_pool_run(m->compute, silu_quant_worker, &sq);
+        else
+            silu_quant_worker(&sq, 0, 1);
+    } else {
         struct silu_job sj = {.lo = lo, .n = k * r};
         if (sj.n >= 512 && m->compute)
             janas_pool_run(m->compute, silu_worker, &sj);
         else
             silu_worker(&sj, 0, 1);
     }
-    janas_round_bf16_n(lo, lob, k * r);
-    product(m, up, lo, lob, m->hc_q, m->hc_gate + first * hd, (uint32_t)k,
-            1.0f);
+    if (!bsq)
+        janas_round_bf16_n(lo, lob, k * r);
+    if (bsq) {
+        struct janas_matvec_task tu = {.type = JANAS_BSQ4_DENSE,
+                                       .w = hc_data(m, cup),
+                                       .x = qx,
+                                       .y = m->hc_gate + first * hd,
+                                       .rows = hd,
+                                       .cols = r,
+                                       .n_vec = (uint32_t)k,
+                                       .x_stride = r / JANAS_QK};
+        janas_m_products(m, janas_m_gpu(m, 0), &tu, 1);
+    } else
+        product(m, cup ? cup : up, lo, lob, m->hc_q, m->hc_gate + first * hd,
+                (uint32_t)k, 1.0f);
     if (k == 1) {
         size_t dm = m->d_model;
         janas_pool_run(m->compute, mean_one_worker, &t);
@@ -641,9 +916,24 @@ hc_mix(struct janas_llm_model *m, const struct janas_jns_tensor *norm,
                                m->xq + first * (dm / JANAS_QK), (uint32_t)dm);
     } else
         run(m, mean_worker, &t);
-    if (inject)
-        product(m, inject, x, xb, m->hc_q, m->hc_inj + first * m->hc_n,
-                (uint32_t)k, 1.0f);
+    if (inject && !fused_inj) {
+        if (bsq) {
+            struct janas_matvec_task ti = {.type = JANAS_BSQ4_DENSE,
+                                           .w = cip,
+                                           .x = qx,
+                                           .y = m->hc_inj +
+                                                first * m->hc_n,
+                                           .rows = m->hc_n,
+                                           .cols = hd,
+                                           .n_vec = (uint32_t)k,
+                                           .x_stride = hd / JANAS_QK};
+            janas_m_products(m, janas_m_gpu(m, 0), &ti, 1);
+        } else
+            product(m, cinject ? cinject : inject, x, xb, m->hc_q,
+                    m->hc_inj + first * m->hc_n, (uint32_t)k, 1.0f);
+    }
+    /* bf16 rounding of the low-rank output only served the bf16/quantized
+       matrix (the BSQ4Dense copy reads lo itself) */
     m->phase[JANAS_PH_MIX] += now() - t0;
 }
 
@@ -694,9 +984,30 @@ static void hc_combine(struct janas_llm_model *m, uint32_t n)
     run(m, combine_worker, &t);
 }
 
+/* Every stream of token j += b times 2 sigmoid(inject / hc_n): one row, for
+   blockspec's batched MTP prefill (only the last row's sublayers run). */
+static void hc_combine_row(struct janas_llm_model *m, uint32_t j, const float *b)
+{
+    size_t dm = m->d_model, hd = (size_t)m->hc_n * dm;
+    float inv = 1.0f / (float)m->hc_n;
+    for (uint32_t c = 0; c < m->hc_n; c++) {
+        float w = 2.0f * sigmoid(m->hc_inj[(size_t)j * m->hc_n + c] * inv);
+        float *s = m->hc_res + (size_t)j * hd + (size_t)c * dm;
+#if defined(__x86_64__)
+        if (m->avx2) {
+            combine_avx2(s, b, w, dm);
+            continue;
+        }
+#endif
+        for (size_t i = 0; i < dm; i++)
+            s[i] += b[i] * w;
+    }
+}
+
 void janas_m_hc_head(struct janas_llm_model *m, uint32_t first, uint32_t n)
 {
-    hc_mix(m, m->hco_norm, m->hco_down, m->hco_up, NULL, first, n);
+    hc_mix(m, m->hco_norm, m->hco_down, m->hco_up, NULL, m->cpu_hco_down,
+           m->cpu_hco_up, NULL, first, n);
 }
 
 int janas_m_cpu_head(struct janas_llm_model *m, const float *hidden,
@@ -812,13 +1123,38 @@ int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
         if (g != 0)
             return g;
     }
-    hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0], 0,
-           n);
+    hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0],
+           ly->cpu_hc_down[0], ly->cpu_hc_up[0], ly->cpu_hc_inject[0], 0, n);
     memset(m->x, 0, (size_t)n * dm * sizeof(float));
     janas_m_attn_layer(m, ly, n, pos0);
+    if (n > 1 && !all_logits && !getenv("JANAS_MTP_BATCH_FULL")) {
+        /* Blockspec's MtpPrefillBlock: the batch's attention fills the MTP
+           KV cache for every row, but only the last row's streams go on
+           through the combine, the feed-forward, the MoE and the head. */
+        hc_combine_row(m, n - 1, m->x + (size_t)(n - 1) * dm);
+        hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1],
+               ly->hc_inject[1], ly->cpu_hc_down[1], ly->cpu_hc_up[1],
+               ly->cpu_hc_inject[1], n - 1, n);
+        memcpy(m->xn, m->xn + (size_t)(n - 1) * dm, dm * sizeof(float));
+        memcpy(m->xq, m->xq + (size_t)(n - 1) * (dm / JANAS_QK),
+               (dm / JANAS_QK) * sizeof(*m->xq));
+        if (m->precise_2pass && m->xq2)
+            memcpy(m->xq2, m->xq2 + (size_t)(n - 1) * (dm / JANAS_QK),
+                   (dm / JANAS_QK) * sizeof(*m->xq2));
+        memset(m->x, 0, dm * sizeof(float));
+        if (janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, 1,
+                              MOE_ALL) != 0)
+            return -1;
+        hc_combine_row(m, n - 1, m->x);
+        memcpy(m->mtp_hid + (size_t)(n - 1) * hd,
+               m->hc_res + (size_t)(n - 1) * hd, hd * sizeof(float));
+        hc_mix(m, m->mtp_hco_norm, m->mtp_hco_down, m->mtp_hco_up, NULL,
+               m->cpu_mtp_hco_down, m->cpu_mtp_hco_up, NULL, n - 1, n);
+        return 0;
+    }
     hc_combine(m, n);
-    hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1], ly->hc_inject[1], 0,
-           n);
+    hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1], ly->hc_inject[1],
+           ly->cpu_hc_down[1], ly->cpu_hc_up[1], ly->cpu_hc_inject[1], 0, n);
     memset(m->x, 0, (size_t)n * dm * sizeof(float));
     if (janas_m_moe_block(m, ly, m->mtp_cache, m->mtp_jl, m->mtp_cl, n,
                           MOE_ALL) != 0)
@@ -826,7 +1162,34 @@ int janas_m_hc_mtp(struct janas_llm_model *m, const float *hidden, uint32_t n,
     hc_combine(m, n);
     /* the wide streams, which the next draft step reads (h_nextn) */
     memcpy(m->mtp_hid, m->hc_res, (size_t)n * hd * sizeof(float));
-    hc_mix(m, m->mtp_hco_norm, m->mtp_hco_down, m->mtp_hco_up, NULL, first, n);
+    hc_mix(m, m->mtp_hco_norm, m->mtp_hco_down, m->mtp_hco_up, NULL,
+           m->cpu_mtp_hco_down, m->cpu_mtp_hco_up, NULL, first, n);
+    /* Blockspec's attention-drift fix: keep the recursive draft hidden
+       states norm-bounded when a step chains on its own output. The logits
+       above were made from the unnormalized streams, as there; only the
+       hidden handed to the next draft step is normalized, per stream with
+       unit weight (BLOCKSPEC_MTP_POSTNORM=0 or JANAS_MTP_POSTNORM=0 turns
+       it off for A/B runs). */
+    if (n == 1) {
+        static int postnorm = -1;
+        if (postnorm < 0) {
+            const char *e = getenv("JANAS_MTP_POSTNORM");
+            if (!e || !*e)
+                e = getenv("BLOCKSPEC_MTP_POSTNORM");
+            postnorm = !(e && e[0] == '0');
+        }
+        if (postnorm) {
+            for (uint32_t s = 0; s < m->hc_n; s++) {
+                float *v = m->mtp_hid + (size_t)s * dm;
+                double ss = 0.0;
+                for (size_t i = 0; i < dm; i++)
+                    ss += (double)v[i] * v[i];
+                float scale = 1.0f / sqrtf((float)(ss / (double)dm) + m->eps);
+                for (size_t i = 0; i < dm; i++)
+                    v[i] *= scale;
+            }
+        }
+    }
     return 0;
 }
 
@@ -1231,34 +1594,40 @@ static int ng_layer(struct janas_llm_model *m, const struct layer *ly,
         }
     size_t dm = m->d_model;
     float *eb = m->ng_emb + (size_t)m->blk * dm;
-    to_bf16(m->ng_emb, eb, (size_t)n * dm);
-    if (dm % JANAS_QK == 0 && plain_quantized(m, ly->ng_key) &&
-        plain_quantized(m, ly->ng_value)) {
+    const struct janas_jns_tensor *ngk = ly->cpu_ng_key ? ly->cpu_ng_key
+                                                        : ly->ng_key;
+    const struct janas_jns_tensor *ngv = ly->cpu_ng_value ? ly->cpu_ng_value
+                                                          : ly->ng_value;
+    const int ng_bsq = ly->cpu_ng_key && ly->cpu_ng_value;
+    if (!ng_bsq)
+        to_bf16(m->ng_emb, eb, (size_t)n * dm);
+    if (dm % JANAS_QK == 0 && plain_quantized(m, ngk) &&
+        plain_quantized(m, ngv)) {
         size_t nb = dm / JANAS_QK;
         for (uint32_t j = 0; j < n; j++)
             janas_q8k_quantize(m->ng_emb + (size_t)j * dm,
                                m->ng_q + (size_t)j * nb, (uint32_t)dm);
         struct janas_matvec_task tkv[2] = {
-            {.type = (int)ly->ng_key->type,
-             .w = data(m, ly->ng_key),
+            {.type = (int)ngk->type,
+             .w = hc_data(m, ngk),
              .x = m->ng_q,
              .y = m->ng_kq,
-             .rows = (uint32_t)ly->ng_key->dims[1],
+             .rows = (uint32_t)ngk->dims[1],
              .cols = dm,
              .n_vec = n,
              .x_stride = nb},
-            {.type = (int)ly->ng_value->type,
-             .w = data(m, ly->ng_value),
+            {.type = (int)ngv->type,
+             .w = hc_data(m, ngv),
              .x = m->ng_q,
              .y = m->ng_val,
-             .rows = (uint32_t)ly->ng_value->dims[1],
+             .rows = (uint32_t)ngv->dims[1],
              .cols = dm,
              .n_vec = n,
              .x_stride = nb}};
         janas_m_products(m, janas_m_gpu(m, 0), tkv, 2);
     } else {
-        product(m, ly->ng_key, m->ng_emb, eb, m->ng_q, m->ng_kq, n, 1.0f);
-        product(m, ly->ng_value, m->ng_emb, eb, m->ng_q, m->ng_val, n, 1.0f);
+        product(m, ngk, m->ng_emb, eb, m->ng_q, m->ng_kq, n, 1.0f);
+        product(m, ngv, m->ng_emb, eb, m->ng_q, m->ng_val, n, 1.0f);
     }
     /* each piece's gates first, then its conv, which reads the inputs the
        gates wrote for the positions before */
@@ -1356,8 +1725,8 @@ int janas_m_hc_layer(struct janas_llm_model *m, uint32_t l,
     const struct layer *ly = &m->layers[l];
     if (l == m->ng_layer && ng_layer(m, ly, tokens, n, pos0) != 0)
         return -1;
-    hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0], 0,
-           n);
+    hc_mix(m, ly->hc_norm[0], ly->hc_down[0], ly->hc_up[0], ly->hc_inject[0],
+           ly->cpu_hc_down[0], ly->cpu_hc_up[0], ly->cpu_hc_inject[0], 0, n);
     trace_row(m, "hc_attn_mixed", m->xn + (size_t)(n - 1) * dm, (uint32_t)dm);
     /* the sublayers add their outputs to x: zero, the output alone */
     memset(m->x, 0, (size_t)n * dm * sizeof(float));
@@ -1366,8 +1735,8 @@ int janas_m_hc_layer(struct janas_llm_model *m, uint32_t l,
     else
         janas_m_attn_layer(m, ly, n, pos0);
     hc_combine(m, n);
-    hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1], ly->hc_inject[1], 0,
-           n);
+    hc_mix(m, ly->hc_norm[1], ly->hc_down[1], ly->hc_up[1], ly->hc_inject[1],
+           ly->cpu_hc_down[1], ly->cpu_hc_up[1], ly->cpu_hc_inject[1], 0, n);
     trace_row(m, "hc_ffn_mixed", m->xn + (size_t)(n - 1) * dm, (uint32_t)dm);
     memset(m->x, 0, (size_t)n * dm * sizeof(float));
     if (janas_m_moe_block(m, ly, m->cache, &m->j.layers[l], l, n, MOE_ALL) != 0)

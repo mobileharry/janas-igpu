@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+// BSQ4Dense dense GEMM reading the raw superblocks directly: a workgroup of
+// eight 16-lane subgroups shares one 16-row block's raw 160-byte superblocks
+// (loaded into shared memory once) across 256 tokens (16 a subgroup). Same
+// arithmetic as bsq4_w8_gemm, with the nibble words and fp16 scales/mins
+// read from the raw row.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint NV = 8;
+layout(constant_id = 1) const uint SG = 16;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 w, x, y;
+    uint rows, nb, nv, xs, ys, q2off;
+} p;
+
+/* 16 rows x 40 words, padded to 41 to keep shared banks apart */
+shared uint sraw[16u * 41u];
+
+uvec2 addv(uvec2 a, uint o)
+{
+    uint c, lo = uaddCarry(a.x, o, c);
+    return uvec2(lo, a.y + c);
+}
+
+int s16lo(uint w) { return int(w << 16u) >> 16; }
+int asum(uint w) { return s16lo(w) + (int(w) >> 16); }
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint tw = gl_WorkGroupID.y * 256u + sg * 16u;
+    U1 W = U1(p.w);
+    F Y = F(p.y);
+    float acc[16];
+    [[unroll]] for (uint i = 0; i < 16u; i++)
+        acc[i] = 0.0f;
+    bool on = tw < p.nv;
+    uint npass = p.q2off != 0u ? 2u : 1u;
+    for (uint pass = 0; pass < npass; pass++) {
+        U1 X = U1(pass == 0u ? p.x : addv(p.x, p.q2off));
+        for (uint s = 0; s < p.nb; s++) {
+            for (uint i = tid; i < 16u * 40u; i += 256u) {
+                uint rr = i / 40u, ww = i % 40u;
+                uint r2 = min(g * 16u + rr, p.rows - 1u);
+                sraw[rr * 41u + ww] = W.v[(r2 * p.nb + s) * 40u + ww];
+            }
+            barrier();
+            if (on) {
+                for (uint j = 0; j < 4u; j++) {
+                    uint g0 = 2u * j, g1 = g0 + 1u;
+                    uint rb = lane * 41u;
+                    vec2 scv = unpackHalf2x16(sraw[rb + j]);
+                    vec2 mnv = unpackHalf2x16(sraw[rb + 4u + j]);
+                    float slo = scv.x, shi = scv.y;
+                    float mlo = mnv.x, mhi = mnv.y;
+                    int lo[8], hi[8];
+                    [[unroll]] for (uint pc = 0; pc < 4u; pc++) {
+                        uint w0 = sraw[rb + 8u + pc * 8u + g0];
+                        uint w1 = sraw[rb + 8u + pc * 8u + g1];
+                        lo[pc] = int(w0 & 0x0f0f0f0fu);
+                        lo[4u + pc] = int((w0 >> 4u) & 0x0f0f0f0fu);
+                        hi[pc] = int(w1 & 0x0f0f0f0fu);
+                        hi[4u + pc] = int((w1 >> 4u) & 0x0f0f0f0fu);
+                    }
+                    for (uint mg = 0; mg < 16u; mg += 8u) {
+                        uint aw[8];
+                        int c0[8], c1[8];
+                        [[unroll]] for (uint q = 0; q < 8u; q++) {
+                            uint v = min(tw + mg + q, p.nv - 1u);
+                            uint base = (v * p.xs + s) * 80u;
+                            aw[q] = lane < 8u
+                                        ? X.v[base + 8u * g0 + lane]
+                                        : X.v[base + 8u * g1 + (lane - 8u)];
+                            c0[q] = 0;
+                            c1[q] = 0;
+                        }
+                        [[unroll]] for (uint w = 0; w < 8u; w++)
+                            [[unroll]] for (uint q = 0; q < 8u; q++) {
+                                uint al = subgroupBroadcast(aw[q], w);
+                                uint ah = subgroupBroadcast(aw[q], w + 8u);
+                                c0[q] += dotPacked4x8EXT(lo[w], int(al));
+                                c1[q] += dotPacked4x8EXT(hi[w], int(ah));
+                            }
+                        [[unroll]] for (uint q = 0; q < 8u; q++) {
+                            uint v = min(tw + mg + q, p.nv - 1u);
+                            uint base = (v * p.xs + s) * 80u;
+                            float scl =
+                                uintBitsToFloat(X.v[base + 72u + g0]);
+                            float sch =
+                                uintBitsToFloat(X.v[base + 72u + g1]);
+                            int a0 = asum(X.v[base + 64u + g0]);
+                            int a1 = asum(X.v[base + 64u + g1]);
+                            acc[mg + q] += (scl * slo) * float(c0[q]) +
+                                           (sch * shi) * float(c1[q]) +
+                                           (scl * mlo) * float(a0) +
+                                           (sch * mhi) * float(a1);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    uint r = g * 16u + lane;
+    [[unroll]] for (uint q = 0; q < 16u; q++) {
+        uint v = tw + q;
+        if (on && r < p.rows && v < p.nv)
+            Y.v[v * p.ys + r] = acc[q];
+    }
+}

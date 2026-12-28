@@ -6571,3 +6571,386 @@ DOTN_ROWS(q2k, struct janas_block_q2k)
 DOTN_ROWS(q3k, struct janas_block_q3k)
 DOTN_ROWS(iq3s, struct janas_block_iq3s)
 #undef DOTN_ROWS
+
+/*
+ * BSQ4Dense (type 1004, blockspec): 256 weights in 160 bytes, eight groups
+ * of 32 affine-quantized with fp16 scale and min. Its nibble layout is
+ * already transposed for AVX2 byte dot products: each 32-byte chunk holds
+ * four weights of all eight groups. The Q8_K activations are transposed
+ * once per call into the same layout (eight chunks of 32 bytes, plus the
+ * eight int32 group sums), then vpdpbusd (or maddubs on AVX2) leaves each
+ * group's integer sum in its own int32 lane. Floats follow the Q4_1/Q5_1
+ * scheme: fma(scale*d32, dot) and fma(min*d32, sum) per group, then the
+ * usual hsum8 of each and their sum, matching janas_bsq4_dot_ref bit for
+ * bit.
+ */
+#define BSQ4XT 288
+#define BSQ4XT_MAX (288 * 1024)
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(bsq4_xt)(const struct janas_block_q8k *x, size_t xs, size_t nv, size_t nb,
+              uint8_t *xt)
+{
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (size_t v = 0; v < nv; v++)
+        for (size_t b = 0; b < nb; b++) {
+            const struct janas_block_q8k *xb = x + v * xs + b;
+            uint8_t *o = xt + BSQ4XT * (v * nb + b);
+            __m256i r[8];
+            _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++) r[j] =
+                _mm256_loadu_si256((const __m256i *)(xb->qs32 + 32 * j));
+            DOTN(t8x8_epi32)(r);
+            _Pragma("GCC unroll 8") for (int j = 0; j < 8; j++)
+                _mm256_storeu_si256((__m256i *)(o + 32 * j), r[j]);
+            _mm256_storeu_si256(
+                (__m256i *)(o + 256),
+                _mm256_madd_epi16(
+                    _mm256_loadu_si256((const __m256i *)xb->bsums32), ones));
+        }
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) uint8_t *
+DOTN(bsq4_buf)(size_t need)
+{
+    static _Thread_local uint8_t *buf;
+    static _Thread_local size_t cap;
+    if (need > cap) {
+        uint8_t *nbuf = janas_aligned_alloc(64, need);
+        if (!nbuf)
+            abort();
+        if (buf)
+            janas_aligned_free(buf);
+        buf = nbuf;
+        cap = need;
+    }
+    return buf;
+}
+
+static inline DOTN_TARGET __attribute__((always_inline)) void
+DOTN(bsq4_xt_body)(const struct janas_block_bsq4 *w,
+                   const struct janas_block_q8k *x, size_t xs, const uint8_t *xt,
+                   size_t nb, float *out, const int nv)
+{
+    const __m256i mask = _mm256_set1_epi8(0x0f);
+    __m256 acc[8], accm[8];
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+    {
+        acc[v] = _mm256_setzero_ps();
+        accm[v] = _mm256_setzero_ps();
+    }
+    for (size_t b = 0; b < nb; b++) {
+        const struct janas_block_bsq4 *wb = w + b;
+        if (nv <= 2)
+            DOTN(prefetch_ahead)(wb, sizeof(*wb));
+        __m256 dk = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)wb->s));
+        __m256 mk = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)wb->m));
+        __m256i lo[4], hi[4];
+        _Pragma("GCC unroll 4") for (int pc = 0; pc < 4; pc++)
+        {
+            __m256i qw = _mm256_loadu_si256((const __m256i *)wb->qs[pc]);
+            lo[pc] = _mm256_and_si256(qw, mask);
+            hi[pc] = _mm256_and_si256(_mm256_srli_epi16(qw, 4), mask);
+        }
+        _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++)
+        {
+            const uint8_t *a = xt + BSQ4XT * ((size_t)v * nb + b);
+            __m256i s = _mm256_setzero_si256();
+            _Pragma("GCC unroll 4") for (int pc = 0; pc < 4; pc++)
+            {
+                __m256i alo =
+                    _mm256_loadu_si256((const __m256i *)(a + 32 * pc));
+                __m256i ahi =
+                    _mm256_loadu_si256((const __m256i *)(a + 32 * (pc + 4)));
+#ifdef DOTN_HAS_VNNI
+                s = DOTN_DPBUSD(s, lo[pc], alo);
+                s = DOTN_DPBUSD(s, hi[pc], ahi);
+#else
+                s = _mm256_add_epi32(s, DOTN_US2(lo[pc], alo, hi[pc], ahi));
+#endif
+            }
+            __m256i as8 = _mm256_loadu_si256((const __m256i *)(a + 256));
+            const struct janas_block_q8k *xb = x + (size_t)v * xs + b;
+            __m256 dx = _mm256_loadu_ps(xb->d32);
+            acc[v] = _mm256_fmadd_ps(_mm256_mul_ps(dk, dx),
+                                     _mm256_cvtepi32_ps(s), acc[v]);
+            accm[v] = _mm256_fmadd_ps(_mm256_mul_ps(mk, dx),
+                                      _mm256_cvtepi32_ps(as8), accm[v]);
+        }
+    }
+    _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) out[v] =
+        DOTN(hsum8_ps)(acc[v]) + DOTN(hsum8_ps)(accm[v]);
+}
+
+static DOTN_TARGET void DOTN(bsq4_xt_n)(const struct janas_block_bsq4 *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t xs, const uint8_t *xt, size_t nb,
+                                        float *o, int nv)
+{
+    switch (nv) {
+    case 8:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 8);
+        break;
+    case 7:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 7);
+        break;
+    case 6:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 6);
+        break;
+    case 5:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 5);
+        break;
+    case 4:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 4);
+        break;
+    case 3:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 3);
+        break;
+    case 2:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 2);
+        break;
+    default:
+        DOTN(bsq4_xt_body)(w, x, xs, xt, nb, o, 1);
+    }
+}
+
+/* Multi-vector one-row kernel: out[v] = row . vector v. */
+static DOTN_TARGET void DOTN(bsq4_dot_multi)(const struct janas_block_bsq4 *w,
+                                             const struct janas_block_q8k *x,
+                                             size_t xs, int nv, size_t nb,
+                                             float *out)
+{
+    size_t g = nb ? BSQ4XT_MAX / (BSQ4XT * nb) : 0;
+    if (g > 8)
+        g = 8;
+    if (g < 1)
+        g = 1;
+    for (size_t v0 = 0; v0 < (size_t)nv; v0 += g) {
+        int n = (size_t)nv - v0 < g ? (int)((size_t)nv - v0) : (int)g;
+        uint8_t *xt = DOTN(bsq4_buf)(BSQ4XT * nb * (size_t)n);
+        DOTN(bsq4_xt)(x + v0 * xs, xs, (size_t)n, nb, xt);
+        float r[8];
+        DOTN(bsq4_xt_n)(w, x + v0 * xs, xs, xt, nb, r, n);
+        for (int i = 0; i < n; i++)
+            out[v0 + (size_t)i] = r[i];
+    }
+}
+
+static DOTN_TARGET float DOTN(bsq4_dot)(const struct janas_block_bsq4 *w,
+                                        const struct janas_block_q8k *x,
+                                        size_t nb)
+{
+    uint8_t *xt = DOTN(bsq4_buf)(BSQ4XT * nb);
+    DOTN(bsq4_xt)(x, 0, 1, nb, xt);
+    float r;
+    DOTN(bsq4_xt_body)(w, x, 0, xt, nb, &r, 1);
+    return r;
+}
+
+static DOTN_TARGET void DOTN(bsq4_rows)(const void *w, size_t row_bytes,
+                                        const struct janas_block_q8k *x,
+                                        size_t nb, size_t rows, float *y)
+{
+    uint8_t *xt = DOTN(bsq4_buf)(BSQ4XT * nb);
+    DOTN(bsq4_xt)(x, 0, 1, nb, xt);
+    for (size_t r = 0; r < rows; r++) {
+        const struct janas_block_bsq4 *wr =
+            (const struct janas_block_bsq4 *)((const char *)w + r * row_bytes);
+        DOTN(bsq4_xt_body)(wr, x, 0, xt, nb, &y[r], 1);
+    }
+}
+
+/* Rows against activations whose transformed superblocks (bsq4_xt) were
+   prepared once for all nv vectors (<= 8): each row reads the weights once
+   and applies them to every vector, as blockspec's DotBsq4RowsBatchX. */
+static DOTN_TARGET void DOTN(bsq4_rows_xt)(const void *w, size_t row_bytes,
+                                          const struct janas_block_q8k *x,
+                                          const uint8_t *xt, size_t xs,
+                                          size_t nv, size_t nb, size_t rows,
+                                          float *y, size_t ys)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const struct janas_block_bsq4 *wr =
+            (const struct janas_block_bsq4 *)((const char *)w + r * row_bytes);
+        float o[8];
+        DOTN(bsq4_xt_n)(wr, x, xs, xt, nb, o, (int)nv);
+        for (size_t v = 0; v < nv; v++)
+            y[r + v * ys] = o[v];
+    }
+}
+
+static DOTN_TARGET void DOTN(bsq4_multi_rows)(
+    const void *w, size_t row_bytes, const struct janas_block_q8k *x,
+    size_t xs, size_t nv, size_t nb, size_t rows, float *y, size_t ys)
+{
+    size_t g = nb ? BSQ4XT_MAX / (BSQ4XT * nb) : 0;
+    if (g > 8)
+        g = 8;
+    if (g < 1)
+        g = 1;
+    if (nv == 1) {
+        DOTN(bsq4_rows)(w, row_bytes, x, nb, rows, y);
+        return;
+    }
+    uint8_t *xt = DOTN(bsq4_buf)(BSQ4XT * nb * g);
+    for (size_t v0 = 0; v0 < nv; v0 += g) {
+        int n = nv - v0 < g ? (int)(nv - v0) : (int)g;
+        const struct janas_block_q8k *xv = x + v0 * xs;
+        DOTN(bsq4_xt)(xv, xs, (size_t)n, nb, xt);
+        for (size_t r = 0; r < rows; r++) {
+            const struct janas_block_bsq4 *wr =
+                (const struct janas_block_bsq4 *)((const char *)w +
+                                                  r * row_bytes);
+            float o[8];
+            DOTN(bsq4_xt_n)(wr, xv, xs, xt, nb, o, n);
+            for (int i = 0; i < n; i++)
+                y[r + (v0 + (size_t)i) * ys] = o[i];
+        }
+    }
+}
+
+/*
+ * BSQ4G128 (type 1005, blockspec compact draft head): 256 weights in two
+ * 128-weight affine groups (fp16 scale and min each). Activations are the
+ * model's Q8_K blocks with per-32 scales (d32); each 128 group sums its
+ * four 32-wide products, so the reference and kernels use the same fma
+ * order and hsum8 tree, bit for bit.
+ */
+static inline DOTN_TARGET __attribute__((always_inline)) float
+DOTN(bsq4g128_hsum8)(__m256 a)
+{
+    return DOTN(hsum8_ps)(a);
+}
+
+static DOTN_TARGET void DOTN(bsq4g128_body)(
+    const struct janas_block_bsq4g128 *w, const struct janas_block_q8k *x,
+    size_t xs, size_t nb, float *out, int nv)
+{
+    const __m256i mask = _mm256_set1_epi8(0x0f);
+#ifndef DOTN_HAS_VNNI
+    const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+    float acc[8], accm[8];
+    for (int v = 0; v < nv; v++) {
+        acc[v] = 0.0f;
+        accm[v] = 0.0f;
+    }
+    for (size_t b = 0; b < nb; b++) {
+        const struct janas_block_bsq4g128 *wb = w + b;
+        for (int gg = 0; gg < 2; gg++) {
+            const uint8_t *p = wb->g[gg];
+            uint16_t sh, mh;
+            memcpy(&sh, p, 2);
+            memcpy(&mh, p + 2, 2);
+            const float s = _cvtsh_ss(sh), m = _cvtsh_ss(mh);
+            const __m256i x0 =
+                _mm256_loadu_si256((const __m256i *)(p + 4));
+            const __m256i x1 =
+                _mm256_loadu_si256((const __m256i *)(p + 36));
+            const __m256i u0 = _mm256_and_si256(x0, mask);
+            const __m256i u1 =
+                _mm256_and_si256(_mm256_srli_epi16(x0, 4), mask);
+            const __m256i u2 = _mm256_and_si256(x1, mask);
+            const __m256i u3 =
+                _mm256_and_si256(_mm256_srli_epi16(x1, 4), mask);
+            for (int v = 0; v < nv; v++) {
+                const struct janas_block_q8k *xb = x + (size_t)v * xs + b;
+                const int8_t *q = xb->qs32 + (size_t)gg * 128;
+                __m256i l0, l1, l2, l3;
+#ifdef DOTN_HAS_VNNI
+                l0 = DOTN_DPBUSD(_mm256_setzero_si256(), u0,
+                                 _mm256_loadu_si256((const __m256i *)q));
+                l1 = DOTN_DPBUSD(_mm256_setzero_si256(), u1,
+                                 _mm256_loadu_si256((const __m256i *)(q + 32)));
+                l2 = DOTN_DPBUSD(_mm256_setzero_si256(), u2,
+                                 _mm256_loadu_si256((const __m256i *)(q + 64)));
+                l3 = DOTN_DPBUSD(_mm256_setzero_si256(), u3,
+                                 _mm256_loadu_si256((const __m256i *)(q + 96)));
+#else
+                l0 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(
+                        u0, _mm256_loadu_si256((const __m256i *)q)),
+                    ones16);
+                l1 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(
+                        u1, _mm256_loadu_si256((const __m256i *)(q + 32))),
+                    ones16);
+                l2 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(
+                        u2, _mm256_loadu_si256((const __m256i *)(q + 64))),
+                    ones16);
+                l3 = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(
+                        u3, _mm256_loadu_si256((const __m256i *)(q + 96))),
+                    ones16);
+#endif
+                const int gi = gg * 4;
+                __m256 fv = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(l0),
+                    _mm256_set1_ps(xb->d32[gi]));
+                fv = _mm256_fmadd_ps(_mm256_cvtepi32_ps(l1),
+                                     _mm256_set1_ps(xb->d32[gi + 1]), fv);
+                fv = _mm256_fmadd_ps(_mm256_cvtepi32_ps(l2),
+                                     _mm256_set1_ps(xb->d32[gi + 2]), fv);
+                fv = _mm256_fmadd_ps(_mm256_cvtepi32_ps(l3),
+                                     _mm256_set1_ps(xb->d32[gi + 3]), fv);
+                const float dot = DOTN(bsq4g128_hsum8)(fv);
+                float sf = 0.0f;
+                for (int sub = 0; sub < 4; sub++) {
+                    const int32_t sm =
+                        (int32_t)xb->bsums32[2 * (gi + sub)] +
+                        (int32_t)xb->bsums32[2 * (gi + sub) + 1];
+                    sf = fmaf(xb->d32[gi + sub], (float)sm, sf);
+                }
+                acc[v] = fmaf(s, dot, acc[v]);
+                accm[v] = fmaf(m, sf, accm[v]);
+            }
+        }
+    }
+    for (int v = 0; v < nv; v++)
+        out[v] = acc[v] + accm[v];
+}
+
+static DOTN_TARGET float DOTN(bsq4g128_dot)(
+    const struct janas_block_bsq4g128 *w, const struct janas_block_q8k *x,
+    size_t nb)
+{
+    float o;
+    DOTN(bsq4g128_body)(w, x, 0, nb, &o, 1);
+    return o;
+}
+
+static DOTN_TARGET void DOTN(bsq4g128_rows)(const void *w, size_t row_bytes,
+                                            const struct janas_block_q8k *x,
+                                            size_t nb, size_t rows, float *y)
+{
+    for (size_t r = 0; r < rows; r++)
+        y[r] = DOTN(bsq4g128_dot)(
+            (const struct janas_block_bsq4g128 *)((const char *)w +
+                                                  r * row_bytes),
+            x, nb);
+}
+
+static DOTN_TARGET void DOTN(bsq4g128_dot_multi)(
+    const struct janas_block_bsq4g128 *w, const struct janas_block_q8k *x,
+    size_t xs, int nv, size_t nb, float *out)
+{
+    DOTN(bsq4g128_body)(w, x, xs, nb, out, nv);
+}
+
+static DOTN_TARGET void DOTN(bsq4g128_multi_rows)(
+    const void *w, size_t row_bytes, const struct janas_block_q8k *x,
+    size_t xs, size_t nv, size_t nb, size_t rows, float *y, size_t ys)
+{
+    for (size_t v0 = 0; v0 < nv; v0 += 8) {
+        int n = nv - v0 < 8 ? (int)(nv - v0) : 8;
+        for (size_t r = 0; r < rows; r++) {
+            float o[8];
+            DOTN(bsq4g128_body)(
+                (const struct janas_block_bsq4g128 *)((const char *)w +
+                                                      r * row_bytes),
+                x + v0 * xs, xs, nb, o, n);
+            for (int i = 0; i < n; i++)
+                y[r + (v0 + (size_t)i) * ys] = o[i];
+        }
+    }
+}

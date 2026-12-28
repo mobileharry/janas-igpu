@@ -23,7 +23,108 @@
 #define cpu_relax() ((void)0)
 #endif
 
-#define SPIN_ITERATIONS 200000
+#ifdef _WIN32
+#include <windows.h>
+/* Blockspec R59's scheduling details: every worker and caller runs at
+   highest thread priority; the process priority is kept normal by default
+   here because R48 shares the process with the GPU driver and disk I/O, and
+   realtime/high priority starved them on the development laptop (a 36-token
+   prompt took 280 s at high/realtime against 8 s at normal). Blockspec's
+   CPU-only realtime class is opt-in: JANAS_PROC_PRIO / BLOCKSPEC_PROC_PRIO
+   r realtime (falling back to high), h high, n normal. The per-thread boost
+   is disabled by JANAS_NO_HIGHPRIO / BLOCKSPEC_NO_HIGHPRIO. */
+static void boost_process_once(void)
+{
+    static int done = 0;
+    if (done)
+        return;
+    done = 1;
+    const char *pc = getenv("JANAS_PROC_PRIO");
+    if (!pc || !*pc)
+        pc = getenv("BLOCKSPEC_PROC_PRIO");
+    DWORD cls = NORMAL_PRIORITY_CLASS;
+    if (pc && (*pc == 'r' || *pc == 'R'))
+        cls = REALTIME_PRIORITY_CLASS;
+    else if (pc && (*pc == 'h' || *pc == 'H'))
+        cls = HIGH_PRIORITY_CLASS;
+    if (cls == NORMAL_PRIORITY_CLASS)
+        return;
+    SetLastError(0);
+    if (!SetPriorityClass(GetCurrentProcess(), cls) &&
+        cls == REALTIME_PRIORITY_CLASS)
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+}
+
+static void boost_current_thread_once(void)
+{
+    static _Thread_local int done = 0;
+    if (done)
+        return;
+    done = 1;
+    const char *e = getenv("JANAS_NO_HIGHPRIO");
+    if (!e || !*e)
+        e = getenv("BLOCKSPEC_NO_HIGHPRIO");
+    if (!(e && e[0] && e[0] != '0'))
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+}
+#else
+static void boost_process_once(void) {}
+static void boost_current_thread_once(void) {}
+#endif
+
+#ifdef _WIN32
+static pthread_mutex_t prio_mu = PTHREAD_MUTEX_INITIALIZER;
+static int prio_depth;
+static int prio_saved_ok;
+static DWORD prio_saved;
+static int prio_mode = -1; /* -1 unset, 0 explicit JANAS_PROC_PRIO, 1 scoped, 2 off */
+
+void janas_scoped_priorities_enter(void)
+{
+    if (prio_mode < 0) {
+        const char *e = getenv("JANAS_SCOPED_RT");
+        const char *p = getenv("JANAS_PROC_PRIO");
+        if (!p || !*p)
+            p = getenv("BLOCKSPEC_PROC_PRIO");
+        /* Off by default: in the R48 server process (GPU driver, HTTP,
+           disk-backed expert cache) raising the whole process to realtime
+           for decode passes starved the rest and slowed a short reply from
+           ~30 to ~5 tok/s (or ~470 s cold). Opt-in with JANAS_SCOPED_RT=1
+           for CPU-only cases like blockspec. */
+        prio_mode = p && *p ? 0 : (e && atoi(e) != 0) ? 1 : 2;
+    }
+    if (prio_mode != 1)
+        return;
+    pthread_mutex_lock(&prio_mu);
+    if (prio_depth++ == 0) {
+        prio_saved = GetPriorityClass(GetCurrentProcess());
+        prio_saved_ok = prio_saved != 0 && prio_saved != REALTIME_PRIORITY_CLASS;
+        if (prio_saved_ok) {
+            SetLastError(0);
+            if (!SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS))
+                SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        }
+    }
+    pthread_mutex_unlock(&prio_mu);
+}
+
+void janas_scoped_priorities_leave(void)
+{
+    if (prio_mode != 1)
+        return;
+    pthread_mutex_lock(&prio_mu);
+    if (prio_depth > 0 && --prio_depth == 0 && prio_saved_ok) {
+        SetPriorityClass(GetCurrentProcess(), prio_saved);
+        prio_saved_ok = 0;
+    }
+    pthread_mutex_unlock(&prio_mu);
+}
+#else
+void janas_scoped_priorities_enter(void) {}
+void janas_scoped_priorities_leave(void) {}
+#endif
+
+#define SPIN_ITERATIONS 50000
 
 /*
  * The end of a run is where twenty threads meet, and a single counter that
@@ -172,6 +273,15 @@ static void *worker(void *v)
     free(v);
     if (p->cpus)
         janas_pin_current_thread(p->cpus[wa.tid]);
+    boost_current_thread_once();
+    static long inactive_spin;
+    if (inactive_spin == 0) {
+        const char *e = getenv("JANAS_INACTIVE_SPIN");
+        if (!e || !*e)
+            e = getenv("BLOCKSPEC_INACTIVE_SPIN");
+        const long v = e && *e ? atol(e) : 20000L;
+        inactive_spin = v > 0 ? v : 1; /* 1: env 0 disables the spin */
+    }
 
     unsigned long long seen = 0;
     for (;;) {
@@ -183,11 +293,15 @@ static void *worker(void *v)
            left out - seen is zero - and a thread that took it for one would
            sleep where nothing wakes it. */
         int idle = seen != 0 && ticket_tid(seen, wa.tid) < 0;
+        uint32_t spin_limit =
+            idle ? (uint32_t)(inactive_spin > 1 ? inactive_spin : 0)
+                 : (uint32_t)atomic_load_explicit(&p->spin,
+                                                  memory_order_relaxed);
         while ((t = atomic_load_explicit(&p->ticket, memory_order_acquire)) ==
                    seen &&
                !atomic_load(&p->stop)) {
-            if (!idle && ++spins < atomic_load_explicit(&p->spin,
-                                                        memory_order_relaxed)) {
+            if (spin_limit > 0 && (uint32_t)spins < spin_limit) {
+                ++spins;
                 cpu_relax();
                 continue;
             }
@@ -219,13 +333,24 @@ struct janas_pool *janas_pool_create(int n_threads, const int *cpus)
 {
     if (n_threads < 1 || n_threads > 255)
         return NULL;
+    boost_process_once();
+    boost_current_thread_once();
     struct janas_pool *p = calloc(1, sizeof(*p));
     if (!p)
         return NULL;
     p->n_threads = n_threads;
     p->active = n_threads;
     atomic_init(&p->ticket, 0);
-    atomic_init(&p->spin, SPIN_ITERATIONS);
+    int spin = SPIN_ITERATIONS;
+    const char *se = getenv("JANAS_SPIN");
+    if (!se || !*se)
+        se = getenv("BLOCKSPEC_SPIN");
+    if (se && *se) {
+        long v = atol(se);
+        if (v > 0)
+            spin = (int)v;
+    }
+    atomic_init(&p->spin, spin);
     p->threads = calloc((size_t)n_threads, sizeof(pthread_t));
     p->done = janas_aligned_alloc(LINE, (size_t)n_threads * sizeof(*p->done));
     if (p->done)
@@ -271,6 +396,7 @@ static void pool_trace_run(struct janas_pool *p, janas_pool_fn fn,
 void janas_pool_run_named(struct janas_pool *p, janas_pool_fn fn, void *arg,
                           const char *name)
 {
+    boost_current_thread_once();
     p->fn = fn;
     p->arg = arg;
     unsigned set = (unsigned)p->active | (unsigned)p->skip_lo << 8 |

@@ -56,6 +56,8 @@ int q8(float v, float id)
     return int(clamp(q, -127.0, 127.0));
 }
 
+bool set(uvec2 a) { return a.x != 0u || a.y != 0u; }
+
 void main()
 {
     uint t = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, j = gl_WorkGroupID.y;
@@ -90,10 +92,11 @@ void main()
     uint nb = p.d / 256u;
     uint base = (j * nb + b) * 80u;
     U Q = U(p.q256), Q32 = U(p.q32);
-    if (t % 4u == 0u) {
+    bool hasq = set(p.q256), has32 = set(p.q32);
+    if (hasq && t % 4u == 0u)
         Q.v[base + t / 4u] = wa;
+    if (has32 && t % 4u == 0u)
         Q32.v[base + t / 4u] = wb;
-    }
     int ca = subgroupClusteredAdd(qa, 8u), cb = subgroupClusteredAdd(qb, 8u);
     if (t % 8u == 0u) {
         s8a[t / 8u] = ca;
@@ -101,17 +104,23 @@ void main()
     }
     barrier();
     if (t < 8u) {
-        int sa0 = s8a[4u * t] + s8a[4u * t + 1u],
-            sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
-        Q.v[base + 64u + t] = (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
-        int sb0 = s8b[4u * t] + s8b[4u * t + 1u],
-            sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
-        Q32.v[base + 64u + t] = (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
-        precise float dt =
-            q_scale(max(max(m8[4u * t], m8[4u * t + 1u]),
-                        max(m8[4u * t + 2u], m8[4u * t + 3u])));
-        Q32.v[base + 72u + t] = floatBitsToUint(dt);
+        if (hasq) {
+            int sa0 = s8a[4u * t] + s8a[4u * t + 1u],
+                sa1 = s8a[4u * t + 2u] + s8a[4u * t + 3u];
+            Q.v[base + 64u + t] =
+                (uint(sa0) & 0xffffu) | (uint(sa1) << 16);
+        }
+        if (has32) {
+            int sb0 = s8b[4u * t] + s8b[4u * t + 1u],
+                sb1 = s8b[4u * t + 2u] + s8b[4u * t + 3u];
+            Q32.v[base + 64u + t] =
+                (uint(sb0) & 0xffffu) | (uint(sb1) << 16);
+            precise float dt =
+                q_scale(max(max(m8[4u * t], m8[4u * t + 1u]),
+                            max(m8[4u * t + 2u], m8[4u * t + 3u])));
+            Q32.v[base + 72u + t] = floatBitsToUint(dt);
+        }
     }
-    if (t == 0u)
+    if (hasq && t == 0u)
         Q.v[base + 72u] = floatBitsToUint(dd);
 }

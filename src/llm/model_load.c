@@ -801,9 +801,122 @@ static int load_mtp_internal(struct janas_llm_model *m, char *err,
     return 0;
 }
 
-/* The draft head with the base lowest ids, room for 8192 more tokens. */
-static int init_draft_head(struct janas_llm_model *m, uint32_t base)
+/* A compact draft head file written beside the model (BSDH: count, type,
+   dimension, row bytes, version; token ids; rows). The output head's own
+   type, or blockspec's compact BSQ4G128 draft head, is taken. A BSDH head
+   has a fixed vocabulary, as blockspec's, so later tokens do not grow it.
+   Returns 1 loaded, 0 absent or ignored, -1 missing memory. */
+static int init_draft_head_file(struct janas_llm_model *m, const char *path,
+                                const char *file)
 {
+    char alt[1100];
+    if (!file || !*file) {
+        const char *env = getenv("JANAS_DRAFTHEAD");
+        if (env && *env) {
+            file = env;
+        } else {
+            size_t n = strlen(path);
+            if (n < 5 || strcmp(path + n - 5, ".gguf") != 0 ||
+                n + 11 >= sizeof(alt))
+                return 0;
+            snprintf(alt, sizeof alt, "%.*s.drafthead", (int)(n - 5), path);
+            file = alt;
+        }
+    }
+    FILE *f = fopen(file, "rb");
+    if (!f)
+        return 0;
+    char magic[4];
+    uint32_t hdr[5];
+    int ok = fread(magic, 1, 4, f) == 4 && !memcmp(magic, "BSDH", 4) &&
+             fread(hdr, 4, 5, f) == 5;
+    if (!ok) {
+        fclose(f);
+        return 0;
+    }
+    uint32_t count = hdr[0], type = hdr[1], dim = hdr[2], row_bytes = hdr[3];
+    size_t want_rb;
+    if ((int)type == (int)m->output->type)
+        want_rb = m->d_model / JANAS_QK *
+                  janas_qtype_block_size((int)m->output->type);
+    else if (type == JANAS_BSQ4_G128)
+        want_rb = m->d_model / JANAS_QK *
+                  sizeof(struct janas_block_bsq4g128);
+    else {
+        fclose(f);
+        return 0;
+    }
+    if (dim != m->d_model || row_bytes != want_rb || count == 0 ||
+        count > m->n_vocab) {
+        fclose(f);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 0;
+    }
+    long fsz = ftell(f);
+    uint64_t need = 24 + (uint64_t)count * 4 + (uint64_t)count * row_bytes;
+    if (fsz < 0 || (uint64_t)fsz < need || fseek(f, 24, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
+    int32_t *ids = malloc((size_t)count * sizeof(int32_t));
+    uint8_t *in = calloc(m->n_vocab, 1);
+    if (!ids || !in) {
+        free(ids);
+        free(in);
+        fclose(f);
+        return -1;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (fread(&ids[i], 4, 1, f) != 1 || ids[i] < 0 ||
+            (uint32_t)ids[i] >= m->n_vocab || in[ids[i]]) {
+            free(ids);
+            free(in);
+            fclose(f);
+            return 0;
+        }
+        in[ids[i]] = 1;
+    }
+    m->dh_cap = count;
+    m->dh_w = malloc((size_t)count * row_bytes);
+    m->dh_ids = malloc((size_t)count * sizeof(int32_t));
+    m->dh_logits = malloc((size_t)count * sizeof(float));
+    if (!m->dh_w || !m->dh_ids || !m->dh_logits ||
+        fread(m->dh_w, 1, (size_t)count * row_bytes, f) !=
+            (size_t)count * row_bytes) {
+        free(ids);
+        free(in);
+        free(m->dh_w);
+        free(m->dh_ids);
+        free(m->dh_logits);
+        m->dh_w = NULL;
+        m->dh_ids = NULL;
+        m->dh_logits = NULL;
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    m->dh_src = (int)type == (int)m->output->type ? data(m, m->output) : NULL;
+    m->dh_row = row_bytes;
+    m->dh_panels = 0;
+    m->dh_type = (int)type;
+    m->dh_ext = 1;
+    m->dh_in = in;
+    memcpy(m->dh_ids, ids, (size_t)count * sizeof(int32_t));
+    free(ids);
+    m->dh_n = count;
+    return 1;
+}
+
+/* The draft head with the base lowest ids, room for 8192 more tokens. */
+static int init_draft_head(struct janas_llm_model *m, uint32_t base,
+                           const char *path)
+{
+    int r = init_draft_head_file(m, path, NULL);
+    if (r != 0)
+        return r < 0 ? -1 : 0;
     /* LookAtMyQuant's head in buckets: its rows decoded, turned back to the
        input's basis and put in Q8_0 (janas_m_head_row, panels 2) */
     if (m->output->type == JANAS_LAMQ_TABLE)
@@ -916,6 +1029,10 @@ int janas_m_init_draft_head(struct janas_llm_model *m, const uint8_t *src,
     if (!m->dh_w || !m->dh_ids || !m->dh_in || !m->dh_logits)
         return -1;
     m->dh_panels = panels;
+    m->dh_ext = 0;
+    m->dh_type = panels == 2 ? JANAS_Q8_0
+                 : panels    ? JANAS_PTQ1_0
+                             : (int)m->output->type;
     if (panels)
         for (uint32_t i = 0; i < base; i++)
             janas_m_head_row(src, row_bytes, panels, m->d_model, i,
@@ -1377,6 +1494,8 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         goto fail;
     if (!m->mtp && !o->no_mtp && m->j.h.n_layer > m->n_layer &&
         load_mtp_internal(m, err, err_len) != 0)
+        goto fail;
+    if (m->a->hc && janas_m_hc_cpu_dense(m, err, err_len) != 0)
         goto fail;
     {
         /* the full layers' RoPE factors (theta divided by them, pair by
@@ -1951,7 +2070,7 @@ struct janas_llm_model *janas_llm_model_load(const char *path,
         /* an EAGLE-3 head has a draft vocabulary of its own */
         if (!m->hid || !m->mtp_hid || !m->cat || !m->catq || !m->mtp_cache ||
             (m->eg ? janas_m_eagle_buffers(m) != 0
-                   : init_draft_head(m, dvocab) != 0))
+                   : init_draft_head(m, dvocab, path) != 0))
             goto fail;
     }
     /* weights in a rotated basis (prism.hadamard, the ternary Bonsai):
@@ -2789,6 +2908,29 @@ void janas_m_arena_to_gpu(struct janas_llm_model *m)
 int janas_llm_model_settling(const struct janas_llm_model *m)
 {
     return m->cache && janas_expert_cache_warming(m->cache);
+}
+
+void janas_llm_model_io_stats(const struct janas_llm_model *m,
+                              uint64_t *bytes, double *wait)
+{
+    uint64_t b = 0;
+    double w = 0.0;
+    if (m->cache) {
+        struct janas_expert_cache_stats st;
+        janas_expert_cache_stats(m->cache, &st);
+        b += st.bytes_read + st.prefetch_bytes;
+        w += st.wait_seconds;
+    }
+    if (m->mtp_cache && m->mtp_cache != m->cache) {
+        struct janas_expert_cache_stats st;
+        janas_expert_cache_stats(m->mtp_cache, &st);
+        b += st.bytes_read + st.prefetch_bytes;
+        w += st.wait_seconds;
+    }
+    if (bytes)
+        *bytes = b;
+    if (wait)
+        *wait = w;
 }
 
 uint64_t janas_llm_model_warm_done(const struct janas_llm_model *m)

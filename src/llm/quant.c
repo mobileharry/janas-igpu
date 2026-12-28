@@ -1805,6 +1805,242 @@ static inline void iq2_sub_mask(int type, const void *blk, int l,
     }
 }
 
+/* BSQ4Dense (type 1004, blockspec): 256 weights in 160 bytes. */
+static void bsq4_dequantize(const struct janas_block_bsq4 *w, float *y,
+                            size_t n)
+{
+    for (size_t b = 0; b < n / JANAS_QK; b++, y += JANAS_QK) {
+        for (int g = 0; g < 8; g++) {
+            float s = janas_fp16_to_fp32(w[b].s[g]);
+            float m = janas_fp16_to_fp32(w[b].m[g]);
+            float *o = y + 32 * g;
+            for (int pc = 0; pc < 4; pc++)
+                for (int jj = 0; jj < 4; jj++) {
+                    uint8_t v = w[b].qs[pc][g][jj];
+                    int l = pc * 4 + jj;
+                    o[l] = s * (float)(v & 15) + m;
+                    o[l + 16] = s * (float)(v >> 4) + m;
+                }
+        }
+    }
+}
+
+static float bsq4_dot_ref(const struct janas_block_bsq4 *w,
+                          const struct janas_block_q8k *x, size_t nb)
+{
+    float acc[8] = {0}, accm[8] = {0};
+    for (size_t b = 0; b < nb; b++)
+        for (int g = 0; g < 8; g++) {
+            int32_t dot = 0;
+            for (int pc = 0; pc < 4; pc++)
+                for (int jj = 0; jj < 4; jj++) {
+                    uint8_t v = w[b].qs[pc][g][jj];
+                    int l = pc * 4 + jj;
+                    dot += (v & 15) * x[b].qs32[32 * g + l];
+                    dot += (v >> 4) * x[b].qs32[32 * g + l + 16];
+                }
+            int32_t asum =
+                x[b].bsums32[2 * g] + x[b].bsums32[2 * g + 1];
+            acc[g] = fmaf(janas_fp16_to_fp32(w[b].s[g]) * x[b].d32[g],
+                          (float)dot, acc[g]);
+            accm[g] = fmaf(janas_fp16_to_fp32(w[b].m[g]) * x[b].d32[g],
+                           (float)asum, accm[g]);
+        }
+    return (((acc[0] + acc[4]) + (acc[2] + acc[6])) +
+            ((acc[1] + acc[5]) + (acc[3] + acc[7]))) +
+           (((accm[0] + accm[4]) + (accm[2] + accm[6])) +
+            ((accm[1] + accm[5]) + (accm[3] + accm[7])));
+}
+
+/* BSQ4G128 (type 1005, blockspec compact draft head): 256 weights in two
+   128-weight affine groups, 68 bytes each. */
+/* Per-group affine quantizer, copied from blockspec's quant_bsq.cpp: it
+   minimises the fp16-rounded reconstruction error by trying clipped ranges
+   around the group midrange and refining (scale, min) with two least-squares
+   steps. The stored form is s * code + m, the same the kernels read. */
+static float bsq4_half(float f)
+{
+    return janas_fp16_to_fp32(janas_fp32_to_fp16(f));
+}
+
+static void bsq4_eval_group(const float *x, uint32_t gs, float *rm, float *rs,
+                            float *mse, uint8_t *u)
+{
+    const float inv = *rs > 0.0f ? 1.0f / *rs : 0.0f;
+    float e = 0.0f;
+    for (uint32_t i = 0; i < gs; i++) {
+        int q = *rs > 0.0f ? (int)lrintf((x[i] - *rm) * inv) : 0;
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        u[i] = (uint8_t)q;
+        float d = x[i] - (*rs * (float)q + *rm);
+        e += d * d;
+    }
+    *mse = e;
+}
+
+static void bsq4_quantize_group32(const float *x, float *out_m, float *out_s,
+                                  uint8_t *out_u)
+{
+    float mn = x[0], mx = x[0];
+    for (int i = 1; i < 32; i++) {
+        if (x[i] < mn)
+            mn = x[i];
+        if (x[i] > mx)
+            mx = x[i];
+    }
+    const float c = 0.5f * (mn + mx), h = 0.5f * (mx - mn);
+    if (h <= 0.0f) {
+        *out_m = bsq4_half(mn);
+        *out_s = 0.0f;
+        memset(out_u, 0, 32);
+        return;
+    }
+    float best_mse = 1e30f, best_m = mn, best_s = 0.0f;
+    uint8_t best_u[32] = {0}, tmp_u[32];
+    static const float alphas[4] = {1.0f, 0.88f, 0.76f, 0.64f};
+    for (int ai = 0; ai < 4; ai++) {
+        const float a = alphas[ai];
+        float rm = bsq4_half(c - h * a),
+              rs = bsq4_half(2.0f * h * a / 15.0f), mse;
+        bsq4_eval_group(x, 32, &rm, &rs, &mse, tmp_u);
+        if (mse < best_mse) {
+            best_mse = mse;
+            best_m = rm;
+            best_s = rs;
+            memcpy(best_u, tmp_u, 32);
+        }
+    }
+    for (int it = 0; it < 2; it++) {
+        float sumq = 0.0f, sumq2 = 0.0f, sumx = 0.0f, sumxq = 0.0f;
+        for (int i = 0; i < 32; i++) {
+            float qf = (float)best_u[i];
+            sumq += qf;
+            sumq2 += qf * qf;
+            sumx += x[i];
+            sumxq += x[i] * qf;
+        }
+        const float n = 32.0f;
+        const float denom = n * sumq2 - sumq * sumq;
+        if (denom <= 1e-6f)
+            break;
+        const float sls = (n * sumxq - sumq * sumx) / denom;
+        if (sls <= 1e-12f)
+            break;
+        const float mls = (sumx - sls * sumq) / n;
+        float rm = bsq4_half(mls), rs = bsq4_half(sls), mse;
+        bsq4_eval_group(x, 32, &rm, &rs, &mse, tmp_u);
+        if (mse >= best_mse)
+            break;
+        best_mse = mse;
+        best_m = rm;
+        best_s = rs;
+        memcpy(best_u, tmp_u, 32);
+    }
+    *out_m = best_m;
+    *out_s = best_s;
+    memcpy(out_u, best_u, 32);
+}
+
+void janas_bsq4_dense_quantize_row(const float *src, uint8_t *dst, size_t cols)
+{
+    const size_t nsb = cols / 256;
+    for (size_t sb = 0; sb < nsb; sb++) {
+        uint8_t u[8][32];
+        uint16_t sh[8], mh[8];
+        for (int g = 0; g < 8; g++) {
+            float m = 0.0f, s = 0.0f;
+            bsq4_quantize_group32(src + (sb * 8 + g) * 32, &m, &s, u[g]);
+            sh[g] = janas_fp32_to_fp16(s);
+            mh[g] = janas_fp32_to_fp16(m);
+        }
+        uint8_t *p = dst + sb * 160;
+        memcpy(p, sh, 16);
+        memcpy(p + 16, mh, 16);
+        for (int pc = 0; pc < 4; pc++)
+            for (int g = 0; g < 8; g++)
+                for (int jj = 0; jj < 4; jj++) {
+                    const int j = pc * 4 + jj;
+                    p[32 + pc * 32 + g * 4 + jj] =
+                        (uint8_t)((u[g][j] & 15) | ((u[g][j + 16] & 15) << 4));
+                }
+    }
+}
+
+static void bsq4g128_dequantize(const struct janas_block_bsq4g128 *w, float *y,
+                                size_t n)
+{
+    for (size_t b = 0; b < n / JANAS_QK; b++, y += JANAS_QK) {
+        for (int gg = 0; gg < 2; gg++) {
+            const uint8_t *p = w[b].g[gg];
+            uint16_t sh, mh;
+            memcpy(&sh, p, 2);
+            memcpy(&mh, p + 2, 2);
+            float s = janas_fp16_to_fp32(sh), m = janas_fp16_to_fp32(mh);
+            float *o = y + 128 * gg;
+            for (int j = 0; j < 32; j++) {
+                uint8_t a = p[4 + j], c = p[36 + j];
+                o[j] = s * (float)(a & 15) + m;
+                o[j + 32] = s * (float)(a >> 4) + m;
+                o[j + 64] = s * (float)(c & 15) + m;
+                o[j + 96] = s * (float)(c >> 4) + m;
+            }
+        }
+    }
+}
+
+static float bsq4g128_hsum(const float f[8])
+{
+    return ((f[0] + f[4]) + (f[2] + f[6])) +
+           ((f[1] + f[5]) + (f[3] + f[7]));
+}
+
+static float bsq4g128_dot_ref(const struct janas_block_bsq4g128 *w,
+                              const struct janas_block_q8k *x, size_t nb)
+{
+    float acc = 0.0f, accm = 0.0f;
+    for (size_t b = 0; b < nb; b++)
+        for (int gg = 0; gg < 2; gg++) {
+            const uint8_t *p = w[b].g[gg];
+            uint16_t sh, mh;
+            memcpy(&sh, p, 2);
+            memcpy(&mh, p + 2, 2);
+            const float s = janas_fp16_to_fp32(sh);
+            const float m = janas_fp16_to_fp32(mh);
+            float f[8] = {0};
+            const int gi = gg * 4;
+            for (int sub = 0; sub < 4; sub++) {
+                int32_t lane[8] = {0};
+                for (int l = 0; l < 8; l++)
+                    for (int j = 0; j < 4; j++) {
+                        int idx = sub * 32 + l * 4 + j;
+                        uint8_t u;
+                        if (idx < 32)
+                            u = p[4 + idx] & 15;
+                        else if (idx < 64)
+                            u = p[4 + idx - 32] >> 4;
+                        else if (idx < 96)
+                            u = p[36 + idx - 64] & 15;
+                        else
+                            u = p[36 + idx - 96] >> 4;
+                        lane[l] += (int32_t)u *
+                                   (int32_t)x[b].qs32[gg * 128 + idx];
+                    }
+                for (int l = 0; l < 8; l++)
+                    f[l] = fmaf(x[b].d32[gi + sub], (float)lane[l], f[l]);
+            }
+            const float dot = bsq4g128_hsum(f);
+            float sf = 0.0f;
+            for (int sub = 0; sub < 4; sub++) {
+                int32_t sm = (int32_t)x[b].bsums32[2 * (gi + sub)] +
+                             (int32_t)x[b].bsums32[2 * (gi + sub) + 1];
+                sf = fmaf(x[b].d32[gi + sub], (float)sm, sf);
+            }
+            acc = fmaf(s, dot, acc);
+            accm = fmaf(m, sf, accm);
+        }
+    return acc + accm;
+}
+
 /* The kernels proper: quant_dotn.h, once for AVX2, once for AVX-VNNI and
    once for AVX-512 VNNI, the same instructions in their EVEX form on 256
    bits, for the processors that have them but not AVX-VNNI (Zen 4, Intel
@@ -1939,6 +2175,12 @@ typedef void (*dotn6p_fn)(const struct janas_block_q6kp *, const uint8_t *,
                           const uint8_t *, const struct janas_block_q8k *,
                           size_t, int, size_t, float *);
 static dotn6p_fn dot6p_impl; /* NULL: the scalar reference */
+typedef float (*dotbsq_fn)(const struct janas_block_bsq4 *,
+                           const struct janas_block_q8k *, size_t);
+typedef float (*dotbsqg_fn)(const struct janas_block_bsq4g128 *,
+                            const struct janas_block_q8k *, size_t);
+static dotbsq_fn dotbsq_impl = bsq4_dot_ref;
+static dotbsqg_fn dotbsqg_impl = bsq4g128_dot_ref;
 static const char *dot_name = "ref";
 /* the products of bytes and words in one instruction: AVX-VNNI, or
    AVX-512 VNNI (use_evnni too) */
@@ -2020,6 +2262,8 @@ __attribute__((constructor)) static void dot_kernels_init(void)
         dot3_impl = q3k_dot_avx2;
         dotis_impl = iq3s_dot_avx2;
         dot6p_impl = q6kp_dotn_avx2;
+        dotbsq_impl = bsq4_dot_avx2;
+        dotbsqg_impl = bsq4g128_dot_avx2;
         dot_name = "avx2";
         const char *qg = getenv("JANAS_CPU_TILES");
         use_tiles = !(qg && atoi(qg) == 0);
@@ -2058,6 +2302,8 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dot3_impl = q3k_dot_vnni;
             dotis_impl = iq3s_dot_vnni;
             dot6p_impl = q6kp_dotn_vnni;
+            dotbsq_impl = bsq4_dot_vnni;
+            dotbsqg_impl = bsq4g128_dot_vnni;
             dot_name = z ? "avx-vnni (512-bit tiles)" : "avx-vnni";
         } else if (__builtin_cpu_supports("avx512vnni") &&
                    __builtin_cpu_supports("avx512vl") && !plain) {
@@ -2087,6 +2333,8 @@ __attribute__((constructor)) static void dot_kernels_init(void)
             dot3_impl = q3k_dot_evnni;
             dotis_impl = iq3s_dot_evnni;
             dot6p_impl = q6kp_dotn_evnni;
+            dotbsq_impl = bsq4_dot_evnni;
+            dotbsqg_impl = bsq4g128_dot_evnni;
             dot_name = z ? "avx512-vnni (512-bit tiles)" : "avx512-vnni";
         } else if (plain && (__builtin_cpu_supports("avxvnni") ||
                              (__builtin_cpu_supports("avx512vnni") &&
@@ -2572,6 +2820,10 @@ size_t janas_qtype_block_size(int type)
         return sizeof(struct janas_block_q6k);
     case JANAS_Q5_K:
         return sizeof(struct janas_block_q5k);
+    case JANAS_BSQ4_DENSE:
+        return sizeof(struct janas_block_bsq4);
+    case JANAS_BSQ4_G128:
+        return sizeof(struct janas_block_bsq4g128);
     case JANAS_Q8_0:
         return 8 * sizeof(struct janas_block_q8_0);
     case JANAS_IQ4_NL:
@@ -2637,6 +2889,12 @@ void janas_dequantize(int type, const void *w, float *y, size_t n)
         return;
     case JANAS_Q8_0:
         janas_q8_0_dequantize(w, y, n);
+        return;
+    case JANAS_BSQ4_DENSE:
+        bsq4_dequantize(w, y, n);
+        return;
+    case JANAS_BSQ4_G128:
+        bsq4g128_dequantize(w, y, n);
         return;
     case JANAS_IQ4_NL:
         janas_iq4nl_dequantize(w, y, n);
@@ -2740,6 +2998,10 @@ float janas_dot(int type, const void *w, const struct janas_block_q8k *x,
         return janas_q5k_dot(w, x, nb);
     case JANAS_Q8_0:
         return janas_q8_0_dot(w, x, nb);
+    case JANAS_BSQ4_DENSE:
+        return dotbsq_impl(w, x, nb);
+    case JANAS_BSQ4_G128:
+        return dotbsqg_impl(w, x, nb);
     case JANAS_IQ4_NL:
         return janas_iq4nl_dot(w, x, nb);
     case JANAS_MXFP4:
@@ -2920,6 +3182,12 @@ void janas_dot_rows(int type, const void *w, size_t row_bytes,
         case JANAS_Q8_0:
             f = KPICK(q8_0_rows);
             break;
+        case JANAS_BSQ4_DENSE:
+            f = KPICK(bsq4_rows);
+            break;
+        case JANAS_BSQ4_G128:
+            f = KPICK(bsq4g128_rows);
+            break;
         case JANAS_IQ4_NL:
             f = KPICK(iq4nl_rows);
             break;
@@ -3029,6 +3297,55 @@ static size_t ptq1_tiles_min(void)
     return v;
 }
 #endif
+
+size_t janas_bsq4_xt_bytes(size_t nv, size_t nb)
+{
+#if defined(__x86_64__)
+    if (use_avx2_fma && __builtin_cpu_supports("f16c") && nv >= 1 &&
+        nv <= 8 && nb > 0)
+        return (size_t)288 * nv * nb;
+#else
+    (void)nv;
+    (void)nb;
+#endif
+    return 0;
+}
+
+void janas_bsq4_xt_make(const struct janas_block_q8k *x, size_t x_stride,
+                        size_t nv, size_t nb, uint8_t *xt)
+{
+#if defined(__x86_64__)
+    (KPICK(bsq4_xt))(x, x_stride, nv, nb, xt);
+#else
+    (void)x;
+    (void)x_stride;
+    (void)nv;
+    (void)nb;
+    (void)xt;
+#endif
+}
+
+void janas_bsq4_rows_xt(const void *w, size_t row_bytes,
+                        const struct janas_block_q8k *x, size_t x_stride,
+                        const uint8_t *xt, size_t nv, size_t nb, size_t rows,
+                        float *y, size_t y_stride)
+{
+#if defined(__x86_64__)
+    (KPICK(bsq4_rows_xt))(w, row_bytes, x, xt, x_stride, nv, nb, rows, y,
+                          y_stride);
+#else
+    (void)w;
+    (void)row_bytes;
+    (void)x;
+    (void)x_stride;
+    (void)xt;
+    (void)nv;
+    (void)nb;
+    (void)rows;
+    (void)y;
+    (void)y_stride;
+#endif
+}
 
 void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                           const struct janas_block_q8k *x, size_t x_stride,
@@ -3166,6 +3483,18 @@ void janas_dot_multi_rows(int type, const void *w, size_t row_bytes,
                                  y_stride);
         return;
     }
+    if (type == JANAS_BSQ4_DENSE && use_avx2_fma &&
+        __builtin_cpu_supports("f16c")) {
+        (KPICK(bsq4_multi_rows))(w, row_bytes, x, x_stride, nv, nb, rows, y,
+                                 y_stride);
+        return;
+    }
+    if (type == JANAS_BSQ4_G128 && use_avx2_fma &&
+        __builtin_cpu_supports("f16c")) {
+        (KPICK(bsq4g128_multi_rows))(w, row_bytes, x, x_stride, nv, nb, rows,
+                                     y, y_stride);
+        return;
+    }
 #endif
     if (type == JANAS_PTQ1_P) {
         ptq1p_rows_any(w, x, x_stride, nv, nb, rows, y, y_stride);
@@ -3196,7 +3525,9 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
     }
     if (use_avx2_fma && __builtin_cpu_supports("f16c") &&
         (type == JANAS_Q4_K || type == JANAS_Q6_K || type == JANAS_Q5_K ||
-         type == JANAS_Q8_0 || type == JANAS_IQ4_NL || type == JANAS_IQ4_XS ||
+         type == JANAS_Q8_0 || type == JANAS_BSQ4_DENSE ||
+         type == JANAS_BSQ4_G128 || type == JANAS_IQ4_NL ||
+         type == JANAS_IQ4_XS ||
          type == JANAS_Q4_0 || type == JANAS_Q5_1 || type == JANAS_Q4_1 ||
          type == JANAS_Q3_K || type == JANAS_IQ3_S || type == JANAS_MXFP4 ||
          type == JANAS_Q5_0 || type == JANAS_Q2_0 || type == JANAS_PTQ1_0 ||
@@ -3281,6 +3612,12 @@ void janas_dot_multi(int type, const void *w, const struct janas_block_q8k *x,
                 break;
             case JANAS_IQ3_TS:
                 (KPICK(iq3ts_dotn))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_BSQ4_DENSE:
+                (KPICK(bsq4_dot_multi))(w, xv, x_stride, g, nb, r);
+                break;
+            case JANAS_BSQ4_G128:
+                (KPICK(bsq4g128_dot_multi))(w, xv, x_stride, g, nb, r);
                 break;
             default:
                 (KPICK(q8_0_dotn))(w, xv, x_stride, g, nb, r);

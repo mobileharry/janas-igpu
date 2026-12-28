@@ -23,7 +23,10 @@
 
 int janas_gt_hc_kind(uint32_t type)
 {
-    return type == 30 ? 1 : type == JANAS_Q8_0 ? 2 : 0;
+    return type == 30                     ? 1
+           : type == JANAS_Q8_0           ? 2
+           : type == JANAS_BSQ4_DENSE    ? 3
+                                          : 0;
 }
 
 size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols)
@@ -32,6 +35,8 @@ size_t janas_gt_hc_bytes(int kind, uint32_t rows, uint32_t cols)
         return (size_t)rows * cols * 2;
     if (kind == 2 && cols % 32 == 0)
         return (size_t)rows * (cols / 32) * 34;
+    if (kind == 3 && cols % 256 == 0)
+        return (size_t)rows * (cols / 256) * 160;
     return 0;
 }
 
@@ -257,7 +262,7 @@ static int check_hc(const struct janas_gpu *g,
     size_t hd = (size_t)md->hc * md->dm, r = md->hc_rank;
     if (md->hc < 2 || md->hc > 16 || r % 32 || hd % 256)
         return fail(err, len, "streams of a shape the shaders do not take");
-    int used[3] = {0, 0, 0};
+    int used[4] = {0, 0, 0, 0};
     for (uint32_t l = 0; l <= md->n_layer; l++)
         for (int k = 0; k < (l < md->n_layer ? 2 : 1); k++) {
             const struct janas_gpu_tok_layer *ly =
@@ -272,7 +277,8 @@ static int check_hc(const struct janas_gpu *g,
             size_t db = janas_gt_hc_bytes(dk, (uint32_t)r, (uint32_t)hd),
                    ub = janas_gt_hc_bytes(uk, (uint32_t)hd, (uint32_t)r),
                    ib = ly ? janas_gt_hc_bytes(ik, md->hc, (uint32_t)hd) : 0;
-            if (!dk || !uk || (ly && !ik) || !db || !ub || (ly && !ib))
+            if (!dk || !uk || (ly && !ik) || !db || !ub || (ly && !ib) ||
+                dk > 3 || uk > 3 || ik > 3)
                 return fail(err, len,
                             "a mix of the streams of a type or shape the "
                             "shaders do not take");
@@ -287,7 +293,8 @@ static int check_hc(const struct janas_gpu *g,
                 return fail(err, len,
                             "a mix of the streams out of the GPU's reach");
         }
-    if ((used[1] && !g->pipe_dm[1]) || (used[2] && !g->pipe_dm[2]))
+    if ((used[1] && !g->pipe_dm[1]) || (used[2] && !g->pipe_dm[2]) ||
+        (used[3] && !g->pipe_bsq4))
         return fail(err, len, "streams of a shape the shaders do not take");
     if (md->ng_layer < md->n_layer) {
         const struct janas_gpu_tok_layer *ly = &md->layers[md->ng_layer];
@@ -1860,6 +1867,12 @@ int janas_gt_make_cb(struct janas_gpu *g, struct janas_gpu_tok *t,
     int prev_mode = g->w8_cache_mode;
     uint32_t prev_off = g->w8_slot_off;
     int own = (t->join_rec && t->moe_joined) || t->w8_group;
+    /* create the staging buffer before choosing the slot mode: created
+       lazily inside the owner's own recording, its size was still 0 and
+       the owner decoded each matrix into slot 0 while the other blocks
+       reused the slots it never wrote */
+    if (own)
+        janas_g_w8_stage_ensure(g);
     if (own && g->w8s.bytes < (40u << 20))
         own = 0; /* tight stage: decode each matrix into slot 0 */
     g->w8_cache_mode = own ? (t->w8_owner ? 1 : 2) : 0;

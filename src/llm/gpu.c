@@ -30,6 +30,10 @@
 #include "q6kp_matvec.h"   /* janas_spv_q6kp_matvec */
 #include "q5k_matvec.h"    /* janas_spv_q5k_matvec */
 #include "q8_0_matvec.h"   /* janas_spv_q8_0_matvec */
+#include "bsq4_matvec.h"   /* janas_spv_bsq4_matvec */
+#include "bsq4_w8_decode.h" /* janas_spv_bsq4_w8_decode */
+#include "bsq4_w8_gemm.h"  /* janas_spv_bsq4_w8_gemm */
+#include "bsq4_gemm.h"     /* janas_spv_bsq4_gemm */
 #include "b32_matvec.h"    /* janas_spv_b32_matvec */
 #include "iq4xs_matvec.h"  /* janas_spv_iq4xs_matvec */
 #include "q3k_matvec.h"    /* janas_spv_q3k_matvec */
@@ -1061,6 +1065,22 @@ static struct janas_gpu *vk_create(char *err, size_t err_len)
                       sizeof(janas_spv_w4k_w8_decode), &g->sm_w4kd,
                       &g->pipe_w4kd, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
         g->pipe_w4kd = VK_NULL_HANDLE;
+    if (make_pipeline(g, janas_spv_bsq4_matvec,
+                      sizeof(janas_spv_bsq4_matvec), &g->sm_bsq4,
+                      &g->pipe_bsq4, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
+        g->pipe_bsq4 = VK_NULL_HANDLE;
+    if (make_pipeline(g, janas_spv_bsq4_w8_decode,
+                      sizeof(janas_spv_bsq4_w8_decode), &g->sm_bsq4d,
+                      &g->pipe_bsq4d, 0, NV_PER_GROUP, g->sg) != VK_SUCCESS)
+        g->pipe_bsq4d = VK_NULL_HANDLE;
+    if (janas_g_make_pipeline_sg(g, janas_spv_bsq4_w8_gemm,
+                                 sizeof(janas_spv_bsq4_w8_gemm), &g->sm_bsq4g,
+                                 &g->pipe_bsq4g, 0, 16) != 16)
+        g->pipe_bsq4g = VK_NULL_HANDLE;
+    if (janas_g_make_pipeline_sg(g, janas_spv_bsq4_gemm,
+                                 sizeof(janas_spv_bsq4_gemm), &g->sm_bsq4n,
+                                 &g->pipe_bsq4n, 0, 16) != 16)
+        g->pipe_bsq4n = VK_NULL_HANDLE;
     if (getenv("JANAS_GPU_VERBOSE"))
         fprintf(stderr,
                 "gpu: w8 dense pipelines decode=%d gemm=%d q5k=%d/%d q4k=%d "
@@ -1538,6 +1558,22 @@ void janas_gpu_destroy(struct janas_gpu *g)
             g->vkDestroyPipeline(g->dev, g->pipe_w4kd, NULL);
         if (g->sm_w4kd)
             g->vkDestroyShaderModule(g->dev, g->sm_w4kd, NULL);
+        if (g->pipe_bsq4)
+            g->vkDestroyPipeline(g->dev, g->pipe_bsq4, NULL);
+        if (g->sm_bsq4)
+            g->vkDestroyShaderModule(g->dev, g->sm_bsq4, NULL);
+        if (g->pipe_bsq4d)
+            g->vkDestroyPipeline(g->dev, g->pipe_bsq4d, NULL);
+        if (g->sm_bsq4d)
+            g->vkDestroyShaderModule(g->dev, g->sm_bsq4d, NULL);
+        if (g->pipe_bsq4g)
+            g->vkDestroyPipeline(g->dev, g->pipe_bsq4g, NULL);
+        if (g->sm_bsq4g)
+            g->vkDestroyShaderModule(g->dev, g->sm_bsq4g, NULL);
+        if (g->pipe_bsq4n)
+            g->vkDestroyPipeline(g->dev, g->pipe_bsq4n, NULL);
+        if (g->sm_bsq4n)
+            g->vkDestroyShaderModule(g->dev, g->sm_bsq4n, NULL);
         janas_g_free_stage(g, &g->w8s);
         if (g->pipe_mm50)
             g->vkDestroyPipeline(g->dev, g->pipe_mm50, NULL);
@@ -1727,7 +1763,8 @@ static const struct {
     N(q4k_mmid),      N(q6kp_mmid),   N(q6k_mmid),     N(iq3s_matvec),
     N(q5k_mmid),      N(expert_act),  N(q4k_row),      N(q6k_row),
     N(q6kp_row),      N(q6ka_row),    N(q4k_mv),       N(q4k_mvd),
-    N(q6k_mvd),       N(q5k_mvd),     N(iq4xs_mvd)
+    N(q6k_mvd),       N(q5k_mvd),     N(iq4xs_mvd),
+    N(bsq4_matvec),   N(bsq4_w8_decode), N(bsq4_w8_gemm), N(bsq4_gemm)
 #undef N
 };
 
@@ -2461,6 +2498,8 @@ int janas_gpu_can(const struct janas_gpu *g, const struct janas_matvec_task *t)
           t->type == JANAS_Q3_K || t->type == JANAS_IQ3_S ||
           b32_kind(t->type) >= 0) &&
          (uintptr_t)t->w % 4 == 0) ||
+        (t->type == JANAS_BSQ4_DENSE &&
+         (uintptr_t)t->w % 16 == 0 && g->pipe_bsq4) ||
         (t->type == JANAS_Q6_K && (uintptr_t)t->w % 4 == 0) ||
         (t->type == JANAS_Q6_K_A && (uintptr_t)t->w % 16 == 0 &&
          (nv == 1 || g->rpv[2][3])) ||
@@ -2522,7 +2561,8 @@ static int b32_kind(int type)
 /* Whether a type reads the activations in blocks of 32 (convert_x). */
 int janas_g_x_in_32(int type)
 {
-    return type == JANAS_Q8_0 || b32_kind(type) >= 0;
+    return type == JANAS_Q8_0 || type == JANAS_BSQ4_DENSE ||
+           b32_kind(type) >= 0;
 }
 
 struct cv_job {
@@ -2808,7 +2848,8 @@ static int in_4g(VkDeviceAddress a, size_t bytes)
 static int vectors_first(const struct janas_gpu *g, VkPipeline p)
 {
     if (p == g->pipe || p == g->pipe6 || p == g->pipe6p || p == g->pipe5 ||
-        p == g->pipe80 || p == g->pipex4 || p == g->pipe3 || p == g->pipei3 ||
+        p == g->pipe80 || p == g->pipe_bsq4 || p == g->pipex4 ||
+        p == g->pipe3 || p == g->pipei3 ||
         p == g->pipe_mv || p == g->pipe_mvd || p == g->pipe_mvd6 ||
         p == g->pipe_mvd5 || p == g->pipe_mvdx4)
         return 1;
@@ -2829,7 +2870,8 @@ static int fast_type(const struct janas_matvec_task *t)
 {
     return t->type == JANAS_Q4_K || t->type == JANAS_Q6_K ||
            t->type == JANAS_Q8_0 || t->type == JANAS_Q5_K ||
-           t->type == JANAS_Q3_K || t->type == JANAS_IQ4_XS ||
+           t->type == JANAS_BSQ4_DENSE || t->type == JANAS_Q3_K ||
+           t->type == JANAS_IQ4_XS ||
            t->type == JANAS_IQ3_S || t->type == JANAS_IQ4_NL ||
            t->type == JANAS_MXFP4 || t->type == JANAS_Q5_0 ||
            t->type == JANAS_Q2_0 || t->type == JANAS_PTQ1_0 ||
@@ -2858,20 +2900,47 @@ int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
     return janas_g_record_task_q2(g, bound, t, rows, xa, ya, ys, 0);
 }
 
+/* The W8 dense staging buffer, created once: one buffer for the whole run,
+   overwritten by each matrix's decode, in command order, never freed while
+   a recorded command buffer may still read it; shrink when the shared GPU
+   heap is tight (128 MiB holds a whole BSQ4Dense layer of W8 slots; the
+   tightest runs need 16 MiB). */
+void janas_g_w8_stage_ensure(struct janas_gpu *g)
+{
+    if (g->w8s.bytes)
+        return;
+    size_t top = 128u << 20;
+    const char *me = getenv("JANAS_W8_STAGE_MB");
+    if (me && atoi(me) >= 4)
+        top = (size_t)atoi(me) << 20;
+    static const size_t mbs[] = {128, 96, 64, 48, 32, 24, 16, 12, 8, 4};
+    for (size_t i = 0; i < sizeof(mbs) / sizeof(mbs[0]); i++) {
+        size_t sz = mbs[i] << 20;
+        if (sz > top)
+            continue;
+        if (janas_g_make_stage(g, &g->w8s, sz, 0) == 0)
+            break;
+        g->w8s.bytes = 0;
+    }
+}
+
 int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
                            const struct janas_matvec_task *t, size_t rows,
                            VkDeviceAddress xa, VkDeviceAddress ya, size_t ys,
                            uint32_t q2off)
 {
-    VkPipeline want = t->type == JANAS_Q6_K     ? g->pipe6
-                      : t->type == JANAS_Q6_K_P ? g->pipe6p
-                      : t->type == JANAS_Q5_K   ? g->pipe5
-                      : t->type == JANAS_Q8_0   ? g->pipe80
-                      : t->type == JANAS_IQ4_XS ? g->pipex4
-                      : t->type == JANAS_Q3_K   ? g->pipe3
-                      : t->type == JANAS_IQ3_S  ? g->pipei3
-                      : b32_kind(t->type) >= 0  ? g->pipe32[b32_kind(t->type)]
-                                                : g->pipe;
+    VkPipeline want = t->type == JANAS_Q6_K      ? g->pipe6
+                      : t->type == JANAS_Q6_K_P  ? g->pipe6p
+                      : t->type == JANAS_Q5_K    ? g->pipe5
+                      : t->type == JANAS_Q8_0    ? g->pipe80
+                      : t->type == JANAS_BSQ4_DENSE ? g->pipe_bsq4
+                      : t->type == JANAS_IQ4_XS  ? g->pipex4
+                      : t->type == JANAS_Q3_K    ? g->pipe3
+                      : t->type == JANAS_IQ3_S   ? g->pipei3
+                      : b32_kind(t->type) >= 0   ? g->pipe32[b32_kind(t->type)]
+                                                 : g->pipe;
+    if (!want)
+        return -1;
     size_t nb = t->cols / JANAS_QK, nv = t->n_vec ? t->n_vec : 1;
     /* blocks of 32 past the whole groups (a row ending inside one): the
        activations' stride counts that group whole */
@@ -2904,6 +2973,36 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
                g->pipe_w5kg;
     int w8q4 = t->type == JANAS_Q4_K && t->x_in_32 && g->pipe_w4kd &&
                g->pipe_w5kg;
+    int w8bsq = t->type == JANAS_BSQ4_DENSE && g->pipe_bsq4d &&
+                g->pipe_bsq4g;
+    /* BSQ4Dense prompt GEMM straight from the raw 160-byte superblocks:
+       no W8 decode/staging pass and no expanded-weight traffic */
+    if (t->type == JANAS_BSQ4_DENSE && g->pipe_bsq4n &&
+        nv >= JANAS_GPU_FAST_N && mm_on() && t->cols % JANAS_QK == 0 &&
+        !tail && rows && (uintptr_t)t->w % 4 == 0) {
+        struct {
+            uint32_t w[2], x[2], y[2];
+            uint32_t rows, nb, nv, xs, ys, q2off;
+        } gp;
+        janas_g_push_addr(gp.w, wa);
+        janas_g_push_addr(gp.x, xa);
+        janas_g_push_addr(gp.y, ya);
+        gp.rows = (uint32_t)rows;
+        gp.nb = (uint32_t)nb;
+        gp.nv = (uint32_t)nv;
+        gp.xs = (uint32_t)xnb;
+        gp.ys = (uint32_t)ys;
+        gp.q2off = q2off;
+        VkPipeline gm = g->pipe_bsq4n;
+        g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, gm);
+        g->vkCmdPushConstants(g->cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                              sizeof(gp), &gp);
+        g->vkCmdDispatch(g->cb, (uint32_t)((rows + 15) / 16),
+                         (uint32_t)((nv + 255) / 256), 1);
+        *bound = gm;
+        g->last_pipe = gm;
+        return 0;
+    }
     static int w8_q5_on = -1, w8_q4_on = -1;
     if (w8_q5_on < 0) {
         const char *e = getenv("JANAS_W8_Q5K");
@@ -2911,34 +3010,17 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
         const char *e4 = getenv("JANAS_W8_Q4K");
         w8_q4_on = e4 ? atoi(e4) != 0 : 1;
     }
-    if (w8_dense && (w8q8 || (w8q5 && w8_q5_on) || (w8q4 && w8_q4_on)) &&
+    if (w8_dense &&
+        (w8q8 || (w8q5 && w8_q5_on) || (w8q4 && w8_q4_on) || w8bsq) &&
         nv >= JANAS_GPU_FAST_N && mm_on() && t->cols % JANAS_QK == 0 &&
         !tail && rows) {
         size_t groups = (rows + 15) / 16, nsb = t->cols / JANAS_QK;
-        uint32_t hdr_words = (w8q5 || w8q4) ? 96u : 128u;
+        uint32_t hdr_words = w8bsq ? 256u : (w8q5 || w8q4) ? 96u : 128u;
         size_t wq_bytes = groups * nsb * 1024u * 4u,
                wh_bytes = groups * nsb * hdr_words * 4u,
                wh_off = (wq_bytes + 255) / 256 * 256;
         size_t need = wh_off + wh_bytes;
-        if (!g->w8s.bytes) {
-            /* one staging buffer for the whole run: it is overwritten by
-               each matrix's decode, in command order, and never freed while
-               a recorded command buffer may still read it; shrink when the
-               shared GPU heap is tight (the tightest runs need 16 MiB) */
-            size_t top = 64u << 20;
-            const char *me = getenv("JANAS_W8_STAGE_MB");
-            if (me && atoi(me) >= 4)
-                top = (size_t)atoi(me) << 20;
-            static const size_t mbs[] = {64, 48, 32, 24, 16, 12, 8, 4};
-            for (size_t i = 0; i < sizeof(mbs) / sizeof(mbs[0]); i++) {
-                size_t sz = mbs[i] << 20;
-                if (sz > top)
-                    continue;
-                if (janas_g_make_stage(g, &g->w8s, sz, 0) == 0)
-                    break;
-                g->w8s.bytes = 0;
-            }
-        }
+        janas_g_w8_stage_ensure(g);
         if (g->w8s.bytes >= need) {
             if (getenv("JANAS_GPU_VERBOSE")) {
                 static int said;
@@ -2993,8 +3075,10 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb0, 0,
                         NULL, 0, NULL);
                 }
-                VkPipeline dp_pipe =
-                    w8q4 ? g->pipe_w4kd : w8q5 ? g->pipe_w5kd : g->pipe_w8qd;
+                VkPipeline dp_pipe = w8bsq ? g->pipe_bsq4d
+                                     : w8q4 ? g->pipe_w4kd
+                                     : w8q5 ? g->pipe_w5kd
+                                            : g->pipe_w8qd;
                 g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                      dp_pipe);
                 g->vkCmdPushConstants(g->cb, g->pl,
@@ -3025,8 +3109,9 @@ int janas_g_record_task_q2(struct janas_gpu *g, VkPipeline *bound,
             gp.xs = (uint32_t)xnb;
             gp.ys = (uint32_t)ys;
             gp.q2off = q2off;
-            VkPipeline gm_pipe =
-                (w8q5 || w8q4) ? g->pipe_w5kg : g->pipe_w8qg;
+            VkPipeline gm_pipe = w8bsq ? g->pipe_bsq4g
+                                 : (w8q5 || w8q4) ? g->pipe_w5kg
+                                                 : g->pipe_w8qg;
             g->vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  gm_pipe);
             g->vkCmdPushConstants(g->cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT,

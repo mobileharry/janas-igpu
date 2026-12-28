@@ -202,6 +202,9 @@ struct janas_gpu {
     VkPipeline pipe_w5kd, pipe_w5kg;
     VkShaderModule sm_w4kd; /* Q4_K W8 dense decode (same GEMM) */
     VkPipeline pipe_w4kd;
+    /* BSQ4Dense: generic matvec, native raw GEMM and W8 decode + GEMM */
+    VkShaderModule sm_bsq4, sm_bsq4d, sm_bsq4g, sm_bsq4n;
+    VkPipeline pipe_bsq4, pipe_bsq4d, pipe_bsq4g, pipe_bsq4n;
     struct stage w8s; /* Q8_0 W8 dense weight staging */
     /* cached mixer command buffer W8 slots (owner decodes, other
        blocks reuse; slot_off reset for each recording) */
@@ -458,6 +461,7 @@ int janas_g_copy_asked(void); /* JANAS_GPU_COPY=1 */
  * GPU_BLOCK bytes: the 32-block one where janas_g_x_in_32), into ya with
  * row stride ys floats: binds its pipeline if bound is another. 0 or -1.
  */
+void janas_g_w8_stage_ensure(struct janas_gpu *g);
 int janas_g_record_task(struct janas_gpu *g, VkPipeline *bound,
                         const struct janas_matvec_task *t, size_t rows,
                         VkDeviceAddress xa, VkDeviceAddress ya, size_t ys);

@@ -124,6 +124,10 @@ struct group_job {
     size_t *first_row; /* first global row of each task, n + 1 entries */
     size_t div;        /* the chunk is 1/div of the rows still to claim */
     atomic_size_t next;
+    /* BSQ4Dense with activations transformed once for all vectors */
+    const uint8_t *xt;
+    const struct janas_block_q8k *xt_x;
+    size_t xt_xs, xt_nv, xt_nb;
 };
 
 static void group_worker(void *arg, int tid, int n_threads)
@@ -157,7 +161,12 @@ static void group_worker(void *arg, int tid, int n_threads)
             size_t nv = k->n_vec ? k->n_vec : 1;
             size_t xs = k->x_stride ? k->x_stride : nb + (tail != 0);
             size_t ys = k->y_stride ? k->y_stride : k->rows;
-            if (k->type == JANAS_Q6_K_P) {
+            if (k->type == JANAS_BSQ4_DENSE && !tail && job->xt &&
+                k->x == job->xt_x && xs == job->xt_xs && nv == job->xt_nv &&
+                nb == job->xt_nb) {
+                janas_bsq4_rows_xt(w0, row_bytes, k->x, xs, job->xt, nv, nb,
+                                   nr, k->y + r0, ys);
+            } else if (k->type == JANAS_Q6_K_P) {
                 size_t pb = nb * JANAS_Q6KP_PLANE;
                 /* eight rows at a time as tiles, where they serve */
                 const uint8_t *pl1 = k->plane[0], *pl0 = k->plane[1];
@@ -348,6 +357,35 @@ void janas_matvec_q4k_group(struct janas_pool *pool,
     struct group_job job = {.tasks = tasks, .n = n, .first_row = first_row};
     job.div = (size_t)janas_pool_active(pool) * 2;
     atomic_init(&job.next, 0);
+    /* BSQ4Dense products (the stream mixes' large down matrix, PLE, the
+       QKV projections) share one transform of their activation vectors:
+       without it every 16-row chunk of a pool worker paid bsq4_xt again. */
+    static _Thread_local uint8_t *xtbuf;
+    static _Thread_local size_t xtcap;
+    for (size_t i = 0; i < n && !job.xt; i++) {
+        const struct janas_matvec_task *t = &tasks[i];
+        size_t nv = t->n_vec, nb = t->cols / JANAS_QK;
+        if (t->type != JANAS_BSQ4_DENSE || t->cols % JANAS_QK ||
+            nv < 2 || nv > 8)
+            continue;
+        size_t xs = t->x_stride ? t->x_stride : nb;
+        size_t need = janas_bsq4_xt_bytes(nv, nb);
+        if (!need)
+            continue;
+        if (need > xtcap) {
+            free(xtbuf);
+            xtbuf = malloc(need);
+            xtcap = xtbuf ? need : 0;
+            if (!xtbuf)
+                break;
+        }
+        janas_bsq4_xt_make(t->x, xs, nv, nb, xtbuf);
+        job.xt = xtbuf;
+        job.xt_x = t->x;
+        job.xt_xs = xs;
+        job.xt_nv = nv;
+        job.xt_nb = nb;
+    }
     janas_pool_run(pool, group_worker, &job);
     if (first_row != first_row_small)
         free(first_row);

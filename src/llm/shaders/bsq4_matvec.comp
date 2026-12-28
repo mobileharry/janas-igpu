@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#version 450
+// BSQ4Dense weights (160 bytes a block of 256: 8 fp16 scales, 8 fp16 mins,
+// then four 32-byte chunks of transposed nibbles) times up to NV vectors,
+// one row per invocation, as janas_bsq4_dot_ref computes it: each group's
+// integer code dot and activation sum in its own fma, the eight positions
+// summed as janas_hsum8 does, scales and mins apart, then added. The
+// activations are the blocks-of-32 q32 layout shared across the subgroup as
+// in q8_0_matvec.comp (qs32 in 16 uvec4, bsums32 in 2, d32 in 2).
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint NV = 8;
+layout(constant_id = 1) const uint SG = 8;
+layout(constant_id = 2) const uint KID = 0;
+const uint NX = (20u + SG - 1u) / SG;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F { float v[]; };
+
+layout(push_constant) uniform P {
+    uvec2 w, x, y;
+    uint rows, nb, nv, xs, ys, level;
+    uvec2 p1, p0;
+    uint tail, q2off;
+} p;
+
+int dp(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
+uvec4 bc(uvec4 xr[NX], uint k) { return subgroupBroadcast(xr[k / SG], k % SG); }
+uint vcomp(uvec4 v, uint i) {
+    return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.z : v.w;
+}
+
+precise float hsum8(float a[8]) {
+    precise float s = ((a[0] + a[4]) + (a[2] + a[6])) +
+                      ((a[1] + a[5]) + (a[3] + a[7]));
+    return s;
+}
+
+void main()
+{
+    uint lane = gl_SubgroupInvocationID;
+    uint grow = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
+    uint row = min(grow, p.rows - 1u);
+    uint v0 = gl_WorkGroupID.x * NV;
+    U4 W = U4(p.w);
+    U4 X = U4(p.x);
+    F Y = F(p.y);
+    precise float acc[NV][8], accm[NV][8];
+    [[unroll]] for (uint v = 0; v < NV; v++)
+        [[unroll]] for (uint g = 0; g < 8u; g++) {
+            acc[v][g] = 0.0;
+            accm[v][g] = 0.0;
+        }
+    for (uint b = 0; b < p.nb; b++) {
+        /* ten uvec4 a 256-weight superblock: scales, mins, 4 chunks of
+           eight groups' words */
+        uvec4 wv[10];
+        uint wb = (row * p.nb + b) * 10u;
+        [[unroll]] for (uint i = 0; i < 10u; i++)
+            wv[i] = W.v[wb + i];
+        [[unroll]] for (uint v = 0; v < NV; v++) {
+            uint vv = min(v0 + v, p.nv - 1u);
+            uint xo = (vv * p.xs + b) * 20u;
+            uvec4 xr[NX];
+            [[unroll]] for (uint j = 0; j < NX; j++)
+                xr[j] = X.v[xo + min(j * SG + lane, 19u)];
+            [[unroll]] for (uint g = 0; g < 8u; g++) {
+                vec2 sh = unpackHalf2x16(vcomp(wv[0], g >> 1u));
+                vec2 mh = unpackHalf2x16(vcomp(wv[1], g >> 1u));
+                float s = (g & 1u) == 0u ? sh.x : sh.y;
+                float m = (g & 1u) == 0u ? mh.x : mh.y;
+                uvec4 qlo = bc(xr, 2u * g);
+                uvec4 qhi = bc(xr, 2u * g + 1u);
+                int dot = 0;
+                [[unroll]] for (uint pc = 0; pc < 4u; pc++) {
+                    uint ww = vcomp(wv[2u + 2u * pc + (g >> 2u)], g & 3u);
+                    uint lo = ww & 0x0f0f0f0fu;
+                    uint hi = (ww >> 4u) & 0x0f0f0f0fu;
+                    dot += dp(lo, vcomp(qlo, pc));
+                    dot += dp(hi, vcomp(qhi, pc));
+                }
+                uvec4 bsv = bc(xr, 16u + (g >> 2u));
+                uint bw = vcomp(bsv, g & 3u);
+                int sumq = (int(bw << 16u) >> 16) + (int(bw) >> 16);
+                uvec4 dsv = bc(xr, 18u + (g >> 2u));
+                float dx = uintBitsToFloat(vcomp(dsv, g & 3u));
+                acc[v][g] = fma(s * dx, float(dot), acc[v][g]);
+                accm[v][g] = fma(m * dx, float(sumq), accm[v][g]);
+            }
+        }
+    }
+    if (grow < p.rows)
+        [[unroll]] for (uint v = 0; v < NV; v++)
+            if (v0 + v < p.nv)
+                Y.v[(v0 + v) * p.ys + row] =
+                    hsum8(acc[v]) + hsum8(accm[v]);
+}

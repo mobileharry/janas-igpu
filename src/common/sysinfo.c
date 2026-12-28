@@ -30,7 +30,56 @@ int janas_cpu_layout(const int *allowed, int n_allowed,
     int kind[JANAS_MAX_CPUS], leader[JANAS_MAX_CPUS];
     janas_os_cpu_kinds(cand, nc, kind, leader);
     l->n = l->n_p_cores = l->n_p_threads = 0;
+    /* Blockspec R59's compute pool reserve: leave one efficiency core out
+       of the pool by default (never zero, never all of them) so the OS
+       keeps a fast CPU while the pool runs at realtime priority. Only the
+       full layout is trimmed; a caller's allowed subset is taken as given,
+       so api.c's layout and model_load's subset do not reserve twice. */
+    int e_total = 0, p_lead[64], np_lead = 0, p_sibs = 0;
+    for (int i = 0; i < nc; i++) {
+        if (kind[i] == 1)
+            e_total++;
+        if (kind[i] == 0) {
+            int seen = 0;
+            for (int j = 0; j < np_lead; j++)
+                seen |= p_lead[j] == leader[i];
+            if (!seen && np_lead < 64)
+                p_lead[np_lead++] = leader[i];
+            else if (seen)
+                p_sibs++;
+        }
+    }
+    int drop_p[64], n_drop_p = 0;
+    if (!allowed) {
+        int reserve_p = 0;
+        const char *rp = getenv("JANAS_RESERVE_P_CORES");
+        if (!rp || !*rp)
+            rp = getenv("BLOCKSPEC_RESERVE_P_CORES");
+        if (rp && *rp) {
+            long v = atol(rp);
+            if (v >= 0 && v < 64)
+                reserve_p = (int)v;
+        }
+        if (reserve_p > 0 && np_lead > reserve_p && p_sibs >= reserve_p)
+            for (int r = 0; r < reserve_p; r++)
+                drop_p[n_drop_p++] = p_lead[np_lead - 1 - r];
+    }
+    int keep_e = e_total;
+    if (!allowed && e_total > 0) {
+        int reserve_e = 1;
+        const char *re = getenv("JANAS_RESERVE_E_CORES");
+        if (!re || !*re)
+            re = getenv("BLOCKSPEC_RESERVE_E_CORES");
+        if (re && *re) {
+            long v = atol(re);
+            if (v >= 1 && v < 64)
+                reserve_e = (int)v;
+        }
+        if (e_total > reserve_e)
+            keep_e = e_total - reserve_e;
+    }
     /* P leaders, P siblings, E leaders, E siblings */
+    int e_seen = 0;
     for (int pass = 0; pass < 4; pass++)
         for (int i = 0; i < nc; i++) {
             int k = pass < 2 ? 0 : 1, want_leader = pass % 2 == 0;
@@ -41,6 +90,16 @@ int janas_cpu_layout(const int *allowed, int n_allowed,
                 first = !(kind[j] == k && leader[j] == leader[i]);
             if (first != want_leader)
                 continue;
+            if (k == 1) {
+                if (e_seen++ >= keep_e)
+                    continue;
+            } else {
+                int drop = 0;
+                for (int j = 0; j < n_drop_p; j++)
+                    drop |= drop_p[j] == leader[i];
+                if (drop)
+                    continue;
+            }
             l->cpus[l->n++] = cand[i];
             if (pass == 0)
                 l->n_p_cores++;

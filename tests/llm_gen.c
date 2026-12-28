@@ -238,7 +238,25 @@ int main(int argc, char **argv)
     /* warm-up run so both measured runs see the same expert cache */
     int na = janas_llm_generate(m, prompt, np, nn, &off, a, &sa);
     na = janas_llm_generate(m, prompt, np, nn, &off, a, &sa);
-    int nb = janas_llm_generate(m, prompt, np, nn, &on, b, &sb);
+    double ph0[JANAS_PH_COUNT] = {0}, ph1[JANAS_PH_COUNT] = {0};
+    int nb = 0;
+    if (getenv("LLM_GEN_PHASES"))
+        janas_llm_model_phase_times(m, ph0);
+    nb = janas_llm_generate(m, prompt, np, nn, &on, b, &sb);
+    if (getenv("LLM_GEN_PHASES")) {
+        static const char *const pn[] = {"QKV", "ATTN", "WO", "ROUTER",
+                                         "EXPERTS", "OUTPUT", "SSM", "MIX"};
+        janas_llm_model_phase_times(m, ph1);
+        printf("phases ms/token:");
+        for (int i = 0; i < JANAS_PH_COUNT; i++)
+            printf(" %s=%.2f", pn[i],
+                   nb ? 1e3 * (ph1[i] - ph0[i]) / nb : 0.0);
+        double sum = 0;
+        for (int i = 0; i < JANAS_PH_COUNT; i++)
+            sum += ph1[i] - ph0[i];
+        printf(" sum_pass=%.2fms\n",
+               sb.passes ? 1e3 * sum / sb.passes : 0.0);
+    }
     if (na < 0 || nb < 0) {
         fprintf(stderr, "generation failed\n");
         return 1;

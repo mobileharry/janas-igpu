@@ -1592,7 +1592,7 @@ static int head_of_vocab(struct janas_llm_model *m,
 void janas_llm_mtp_note_tokens(struct janas_llm_model *m, const int32_t *tokens,
                                uint32_t n)
 {
-    if (!m->dh_w)
+    if (!m->dh_w || m->dh_ext)
         return;
     for (uint32_t j = 0; j < n; j++) {
         int32_t t = tokens[j];
@@ -1616,9 +1616,7 @@ static int mtp_head_logits(struct janas_llm_model *m, const int32_t *tokens,
                             1); /* one-row head */
     double td = now();
     size_t nbd = m->d_model / JANAS_QK;
-    struct janas_matvec_task t = {.type = m->dh_panels == 2 ? JANAS_Q8_0
-                                          : m->dh_panels    ? JANAS_PTQ1_0
-                                                         : (int)m->output->type,
+    struct janas_matvec_task t = {.type = m->dh_type,
                                   .w = m->dh_w,
                                   .x = m->xq + (n - 1) * nbd,
                                   .y = m->dh_logits,

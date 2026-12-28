@@ -546,8 +546,8 @@ struct janas_gpu_tok {
     size_t o_res, o_hxn, o_hxb, o_lo, o_lob, o_hg, o_inj, o_hmean, o_ngk, o_ngv,
         o_ngeb, o_nggv, o_ngemb, o_ngw, o_hrinv;
     VkShaderModule sm_hn, sm_ha, sm_hm, sm_hcb, sm_ngg, sm_ngc, sm_inj,
-        sm_hup;
-    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc, p_inj, p_hup;
+        sm_hup, sm_hupb;
+    VkPipeline p_hn, p_ha, p_hm, p_hcb, p_ngg, p_ngc, p_inj, p_hup, p_hupb;
     /* qwen4exp's indexer: the block's queries and keys, the cos and sin of
        the tokens' positions and the blocks' (the caller's), the scores of
        every block for each token (nbs a token), the positions each attends

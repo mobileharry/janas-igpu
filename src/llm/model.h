@@ -170,6 +170,10 @@ uint64_t janas_llm_model_warm_done(const struct janas_llm_model *m);
 /* True while the cache is still being filled in the background: what a pass
    costs then says nothing about the machine, so nothing is learned from it. */
 int janas_llm_model_settling(const struct janas_llm_model *m);
+/* The expert cache's reads and the caller's wait for them since load, as
+   janas_expert_cache_stats gives them (for the scoped decode priority). */
+void janas_llm_model_io_stats(const struct janas_llm_model *m,
+                              uint64_t *bytes, double *wait);
 
 /* The last janas_llm_model_forward's time without what it waited for
    experts read from the disk, nor the NPU's first compilations: what the

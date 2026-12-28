@@ -2939,6 +2939,103 @@ static void test_dot_q2k(void)
     free(w2);
 }
 
+/* BSQ4Dense (1004) and BSQ4G128 (1005): the kernels against the float
+   product over the dequantized weights and the per-32 activations; rows and
+   1..17 vectors equal the single product to the bit. */
+static void test_dot_bsq(void)
+{
+    enum { NB = 8, N = NB * JANAS_QK, NV = 17, ROWS = 4 };
+    struct janas_block_bsq4 *w4 = malloc(ROWS * NB * sizeof(*w4));
+    struct janas_block_bsq4g128 *wg = malloc(ROWS * NB * sizeof(*wg));
+    struct janas_block_q8k *x = malloc(NV * NB * sizeof(*x));
+    float *xf = malloc(N * sizeof(float)), *wf = malloc(N * sizeof(float));
+    for (int trial = 0; trial < 40; trial++) {
+        unsigned char *p = (unsigned char *)w4;
+        for (size_t i = 0; i < ROWS * NB * sizeof(*w4); i++)
+            p[i] = (unsigned char)rnd();
+        for (int b = 0; b < ROWS * NB; b++)
+            for (int g = 0; g < 8; g++) {
+                w4[b].s[g] = janas_fp32_to_fp16(rndf(0.0005f, 0.03f));
+                w4[b].m[g] = janas_fp32_to_fp16(rndf(-0.05f, 0.05f));
+            }
+        p = (unsigned char *)wg;
+        for (size_t i = 0; i < ROWS * NB * sizeof(*wg); i++)
+            p[i] = (unsigned char)rnd();
+        for (int b = 0; b < ROWS * NB; b++)
+            for (int g = 0; g < 2; g++) {
+                uint16_t sh = janas_fp32_to_fp16(rndf(0.0005f, 0.03f));
+                uint16_t mh = janas_fp32_to_fp16(rndf(-0.05f, 0.05f));
+                memcpy(wg[b].g[g], &sh, 2);
+                memcpy(wg[b].g[g] + 2, &mh, 2);
+            }
+        for (int v = 0; v < NV; v++) {
+            for (int i = 0; i < N; i++)
+                xf[i] = rndf(-1.0f, 1.0f);
+            janas_q8k_quantize(xf, x + v * NB, N);
+        }
+        int types[2] = {JANAS_BSQ4_DENSE, JANAS_BSQ4_G128};
+        for (int ty = 0; ty < 2; ty++) {
+            const void *w = ty ? (const void *)wg : (const void *)w4;
+            int type = types[ty];
+            janas_dequantize(type, w, wf, N);
+            for (int v = 0; v < NV; v++) {
+                double expect = 0.0, mag = 0.0;
+                for (int b = 0; b < NB; b++)
+                    for (int i = 0; i < JANAS_QK; i++) {
+                        double e = (double)wf[b * JANAS_QK + i] *
+                                   x[v * NB + b].d32[i / 32] *
+                                   x[v * NB + b].qs32[i];
+                        expect += e;
+                        mag += fabs(e);
+                    }
+                float fast = janas_dot(type, w, x + v * NB, NB);
+                CHECK(fabs(fast - expect) <= 3e-5 * mag + 1e-5,
+                      "%s dot %g vs %g", ty ? "bsq4g128" : "bsq4", fast,
+                      expect);
+                if (v == 0) {
+                    for (int nv = 1; nv <= NV; nv++) {
+                        float out[NV];
+                        janas_dot_multi(type, w, x, NB, (size_t)nv, NB, out,
+                                        1);
+                        for (int k = 0; k < nv; k++)
+                            CHECK(out[k] == janas_dot(type, w, x + k * NB, NB),
+                                  "%s multi nv %d v %d", ty ? "bsq4g128"
+                                                            : "bsq4",
+                                  nv, k);
+                        size_t xtb = janas_bsq4_xt_bytes((size_t)nv, NB);
+                        if (ty == 0 && xtb) {
+                            uint8_t *xt = malloc(xtb);
+                            float px[NV];
+                            janas_bsq4_xt_make(x, NB, (size_t)nv, NB, xt);
+                            janas_bsq4_rows_xt(
+                                w, janas_qtype_row_bytes(type, N), x, NB, xt,
+                                (size_t)nv, NB, 1, px, 1);
+                            for (int k = 0; k < nv; k++)
+                                CHECK(px[k] ==
+                                          janas_dot(type, w, x + k * NB, NB),
+                                      "bsq4 prepared nv %d v %d", nv, k);
+                            free(xt);
+                        }
+                    }
+                    float rows[4];
+                    size_t rb = (size_t)NB * janas_qtype_block_size(type);
+                    janas_dot_rows(type, w, rb, x, NB, 4, rows);
+                    for (int r = 0; r < 4; r++)
+                        CHECK(rows[r] ==
+                                  janas_dot(type,
+                                            (const char *)w + r * rb, x, NB),
+                              "%s rows %d", ty ? "bsq4g128" : "bsq4", r);
+                }
+            }
+        }
+    }
+    free(w4);
+    free(wg);
+    free(x);
+    free(xf);
+    free(wf);
+}
+
 int main(void)
 {
     /* a test that deadlocks must fail, not hold the suite for ever */
@@ -2977,6 +3074,7 @@ int main(void)
     test_dot_iq3ts();
     test_dot_iq1s();
     test_dot_q2k();
+    test_dot_bsq();
     test_quantize_q4k();
     test_quantize_q6k();
     test_quantize_q8_0();

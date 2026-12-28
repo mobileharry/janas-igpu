@@ -92,6 +92,8 @@ static int type_geometry(uint32_t type, uint64_t *blck, uint64_t *size)
         {40, 64, 36},   /* NVFP4 */
         {42, 64, 18},   /* Q2_0 */
         {143, 128, 28}, /* PTQ1_0 */
+        {1004, 256, 160}, /* BSQ4Dense */
+        {1005, 256, 136}, /* BSQ4G128 */
         {216, 128, 28}, /* PTQ1_P, Janas' panels of PTQ1_0 */
         {18, 256, 98},  /* IQ3_XXS */
         {16, 256, 66},  /* IQ2_XXS */

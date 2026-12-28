@@ -68,4 +68,15 @@ void janas_pool_destroy(struct janas_pool *p);
 /* Pins the calling thread to one CPU. Returns 0 or -1. */
 int janas_pin_current_thread(int cpu);
 
+/*
+ * Scoped process priority for CPU decode (blockspec R58/R59): the process
+ * runs at normal priority while loading, prefilling on the GPU and doing
+ * disk I/O, and at realtime (high when refused) while verifying/decoding on
+ * the CPU. Nested and multi-threaded: the class is raised on the first
+ * enter and restored on the last leave. JANAS_SCOPED_RT=0 disables it;
+ * setting JANAS_PROC_PRIO keeps the old whole-process class instead.
+ */
+void janas_scoped_priorities_enter(void);
+void janas_scoped_priorities_leave(void);
+
 #endif

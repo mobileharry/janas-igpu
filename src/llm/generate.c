@@ -6,6 +6,7 @@
  */
 #include "generate.h"
 
+#include "common/pool.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -250,10 +251,22 @@ static int mtp_draft_sampled(struct janas_llm_model *m, const int32_t *tokens,
  * block's own hidden state. MTP positions past the accepted ones are
  * overwritten by the next call, as in the main KV cache.
  */
+static int is_stop(const struct janas_gen_options *o, int32_t t);
+
+/*
+ * After a pass at position pos that accepted acc drafts: the MTP rows of the
+ * new tokens (token t_{i+1} with the main model's h_i, at position i, for
+ * i = pos .. pos + acc), which keep the block's KV cache complete; then, if
+ * drafting, its guess after the last one and k - 1 more, each chained on the
+ * block's own hidden state. MTP positions past the accepted ones are
+ * overwritten by the next call, as in the main KV cache. Adaptive chains
+ * (blockspec) stop on the cumulative confidence and on a stop token draft.
+ */
 static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
                     uint32_t pos, uint32_t acc, int k, int drafting,
                     float min_conf, struct planner *pl, struct mtp_sample *ms,
-                    float *hrow, int32_t *draft, float *survs, int *n_draft)
+                    const struct janas_gen_options *o, float *hrow,
+                    int32_t *draft, float *survs, int *n_draft)
 {
     /* a row of hidden state: d_model, or qwen4exp's streams */
     uint32_t dm = janas_llm_model_hidden_width(m);
@@ -280,7 +293,8 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
     memcpy(hrow, janas_llm_mtp_hidden(m) + (size_t)acc * dm,
            dm * sizeof(float));
     int got = 1;
-    for (; got < k; got++) {
+    int draft_stop = o && is_stop(o, draft[0]);
+    for (; got < k && !draft_stop; got++) {
         /* planning: chain on only while the last draft is worth verifying
            (the chances only fall along the chain) */
         if (pl && plan_drafts(pl, survs, got) < got)
@@ -296,6 +310,10 @@ static int mtp_step(struct janas_llm_model *m, const int32_t *hist,
             break; /* past the context, or not sure enough */
         survs[got] = surv;
         memcpy(hrow, janas_llm_mtp_hidden(m), dm * sizeof(float));
+        if (o && is_stop(o, draft[got])) {
+            got++; /* the stop token draft is verified, nothing chains on */
+            break;
+        }
         if (pl) {
             double d = now() - tc;
             pl->chain = pl->chain > 0 ? 0.8 * pl->chain + 0.2 * d : d;
@@ -347,6 +365,11 @@ struct janas_llm_session {
     int32_t mdraft[MAX_SPEC_K];
     float msurv[MAX_SPEC_K];
     int n_mdraft; /* MTP drafts ready for the next pass */
+    float draft_min_conf; /* adaptive chain cutoff, 0: planner alone */
+    int draft_conf_set;
+    int draft_chain_k;
+    int rt_ready; /* the last CPU decode pass read no experts from disk:
+                     the next one may run at the realtime class (R58/R59) */
     int sampled_mtp; /* JANAS_MTP_SAMPLED: sampled proposal and verification */
     int pl_persist;  /* planner's shared calibration file stays untouched */
     uint64_t drng;   /* draft proposals' own random sequence */
@@ -768,8 +791,10 @@ void janas_llm_session_reset(struct janas_llm_session *s)
     s->n = s->n_kv = s->ret = s->call_start = 0;
     s->seeded_at = 0;
     s->n_mdraft = 0;
+    s->rt_ready = 0;
     memset(s->mq_n, 0, sizeof s->mq_n);
     s->mtp = janas_llm_model_has_mtp(s->m);
+    s->draft_conf_set = 0;
     memset(s->lp_pos, 0, sizeof(s->lp_pos));
 }
 
@@ -1027,9 +1052,38 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
     s->ret = s->n;
     s->n_mdraft = 0; /* they followed the old last token */
     memset(s->mq_n, 0, sizeof s->mq_n);
+    s->draft_conf_set = 0;
     if (s->mtp)
         janas_llm_mtp_note_tokens(s->m, tokens, n);
     return 0;
+}
+
+/* Adaptive draft chain (blockspec R59): stop a draft chain once its
+   cumulative confidence falls below 0.7 (JANAS_DRAFT_MIN_CONF or
+   BLOCKSPEC_DRAFT_MIN_CONF overrides; 0 restores the planner alone).
+   R61 measured 0.7 on both the blockspec short prompt and the four short
+   prompts: pruning low-confidence drafts cuts the expert union and the
+   target pass cost more than the shorter chain costs. JANAS_DRAFT_CHAIN_K
+   caps the drafts in a pass (default 4: blockspec's W=5 block including the
+   accepted token). */
+static float adaptive_draft_conf(struct janas_llm_session *s)
+{
+    if (!s->draft_conf_set) {
+        const char *e = getenv("JANAS_DRAFT_MIN_CONF");
+        if (!e || !*e)
+            e = getenv("BLOCKSPEC_DRAFT_MIN_CONF");
+        float mc = e && *e ? (float)atof(e) : 0.7f;
+        if (!(mc > 0.0f))
+            mc = 0.0f;
+        s->draft_min_conf = mc;
+        int lim = 4;
+        const char *ck = getenv("JANAS_DRAFT_CHAIN_K");
+        if (ck && atoi(ck) > 0)
+            lim = atoi(ck);
+        s->draft_chain_k = lim > 0 ? lim : 4;
+        s->draft_conf_set = 1;
+    }
+    return s->draft_min_conf;
 }
 
 /* an MTP block's rows after each block of a group
@@ -1223,26 +1277,22 @@ static int draft_step(struct janas_llm_session *s, uint32_t pos, int k,
     return n;
 }
 
-int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
-{
-    on_seq(s);
-    if (s->ret < s->n) {
-        *token = s->hist[s->ret++];
-        return 0;
-    }
-    if (s->n == 0)
-        return -1;
-    if (s->n > s->cap)
-        return 1;
-    if (janas_llm_session_prefill(s) != 0)
-        return -1;
+int janas_llm_session_next(struct janas_llm_session *s, int32_t *token);
 
+static int session_decode(struct janas_llm_session *s, int32_t *token)
+{
     struct janas_llm_model *m = s->m;
     const struct janas_gen_options *o = &s->o;
     uint32_t nv = s->nv, pos = s->n - 1;
     double t0 = now();
     int drafts_wanted = o->spec_mode == JANAS_SPEC_MTP;
     int plan = s->mtp && drafts_wanted && o->spec_auto;
+    float adaptive_conf = s->mtp && drafts_wanted ? adaptive_draft_conf(s)
+                                                  : 0.0f;
+    int adaptive = adaptive_conf > 0.0f;
+    int chain_k = drafts_cap(m, o->spec_k);
+    if (adaptive && chain_k > s->draft_chain_k)
+        chain_k = s->draft_chain_k;
     int32_t block[MAX_SPEC_K + 1];
     block[0] = s->hist[pos];
     int nd = 0;
@@ -1257,7 +1307,7 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
      * the planner decides how many to use and this judgement never runs.
      */
     int probe =
-        o->spec_auto && !plan &&
+        !adaptive && o->spec_auto && !plan &&
         (s->single_cost == 0 || s->st.passes - s->single_at >= AUTO_PROBE);
     /* drafting again after a spell without it: what was learned then was
        learned of other work, and judging on it is how the drafts used to
@@ -1311,15 +1361,18 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
         }
     }
     if (s->mtp && drafts_wanted && s->off_left == 0 && !probe) {
-        nd = plan ? plan_drafts(&s->pl, s->msurv, drafts_cap(m, s->n_mdraft))
-                  : s->n_mdraft;
-        /* one pass in sixteen drafts anyway, as the copies do: a pass of
-           two tokens timed once while the disk was busy made the planner
-           refuse every draft, and with none its cost was never timed again
-           - Qwen3-Next-80B with a 4 GiB cache drafted 33 times in a
-           session and then never (1 Oct 2026) */
-        if (plan && nd == 0 && s->n_mdraft > 0 && s->st.passes % 16 == 0)
-            nd = 1;
+        if (adaptive) {
+            nd = s->n_mdraft;
+            if (nd > chain_k)
+                nd = chain_k;
+        } else {
+            nd = plan ? plan_drafts(&s->pl, s->msurv,
+                                    drafts_cap(m, s->n_mdraft))
+                      : s->n_mdraft;
+            if (plan && nd == 0 && s->n_mdraft > 0 &&
+                s->st.passes % 16 == 0)
+                nd = 1;
+        }
         memcpy(block + 1, s->mdraft, (size_t)nd * sizeof(int32_t));
     }
     if ((uint32_t)nd > s->cap - s->n)
@@ -1443,8 +1496,8 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
         }
         /* worth it only if tokens per second beat single passes, and only
            on evidence fresh enough to be about the same work (see above) */
-        if (o->spec_auto && !plan && !settling && s->single_cost > 0 &&
-            s->spec_seen >= AUTO_WARM &&
+        if (o->spec_auto && !plan && !adaptive && !settling &&
+            s->single_cost > 0 && s->spec_seen >= AUTO_WARM &&
             s->st.passes - s->single_at <= AUTO_FRESH) {
             if (s->gain / s->spec_cost < AUTO_MARGIN / s->single_cost) {
                 if (++s->strikes >= AUTO_STRIKES) {
@@ -1478,11 +1531,15 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
                                  .q_ids = &s->mq_ids[0][0],
                                  .q_probs = &s->mq_probs[0][0],
                                  .q_n = s->mq_n};
-        if (mtp_step(m, s->hist, pos, (uint32_t)acc,
-                     plan ? drafts_cap(m, o->spec_k) : o->spec_k,
-                     s->off_left == 0 && !is_stop(o, t), o->spec_min_conf,
-                     plan ? &s->pl : NULL, s->sampled_mtp ? &msc : NULL,
-                     s->hrow, s->mdraft, s->msurv, &s->n_mdraft) != 0)
+        int k = adaptive
+                    ? chain_k
+                    : (plan ? drafts_cap(m, o->spec_k) : o->spec_k);
+        float min_conf = adaptive ? adaptive_conf : o->spec_min_conf;
+        if (mtp_step(m, s->hist, pos, (uint32_t)acc, k,
+                     s->off_left == 0 && !is_stop(o, t), min_conf,
+                     plan && !adaptive ? &s->pl : NULL,
+                     s->sampled_mtp ? &msc : NULL, o, s->hrow, s->mdraft,
+                     s->msurv, &s->n_mdraft) != 0)
             return -1;
         if (s->sampled_mtp)
             s->drng = msc.rng;
@@ -1490,6 +1547,37 @@ int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
     s->st.decode_seconds += now() - t0;
     *token = s->hist[s->ret++];
     return 0;
+}
+
+int janas_llm_session_next(struct janas_llm_session *s, int32_t *token)
+{
+    on_seq(s);
+    if (s->ret < s->n) {
+        *token = s->hist[s->ret++];
+        return 0;
+    }
+    if (s->n == 0)
+        return -1;
+    if (s->n > s->cap)
+        return 1;
+    if (janas_llm_session_prefill(s) != 0)
+        return -1;
+    uint64_t io0 = 0;
+    double wait0 = 0;
+    janas_llm_model_io_stats(s->m, &io0, &wait0);
+    const int elevate =
+        s->rt_ready && !janas_llm_model_settling(s->m);
+    if (elevate)
+        janas_scoped_priorities_enter();
+    int r = session_decode(s, token);
+    if (elevate)
+        janas_scoped_priorities_leave();
+    uint64_t io1 = 0;
+    double wait1 = 0;
+    janas_llm_model_io_stats(s->m, &io1, &wait1);
+    s->rt_ready =
+        io1 - io0 < (1u << 20) && wait1 - wait0 < 0.005;
+    return r;
 }
 
 int janas_llm_generate(struct janas_llm_model *m, const int32_t *prompt,

@@ -4,41 +4,43 @@
 
 Janas itself stays under GPL-3.0-or-later. Some of the prefill code, data layouts and GPU kernels come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors). Its license and notice are in `docs/inferzero/`, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 
-**Current milestone: R48**, source commit `36cd0cc`, tag `r48-13g`. R48 keeps the accepted R44 behavior: it checked the newest inferzero work, cleaned out paths we never adopted, and finished the attribution and docs. The current profile is the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF with built-in MTP, 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
+**Current milestone: R64 (R63 13GiB 128K milestone regression)**, source commits `4846a08` + `5ff8c6f` + `5c0a864` + `20cf553` + release docs (tag `r63-13g`), tag `r63-13g`. R64 is the unattended regression round for R63: it fixed the env-name registration missed by `test_words` (`JANAS_PREFETCH_DECODE`, `JANAS_MTP_BATCH_FULL`), reran all local gates and benchmarks, and added the release documentation and three-way comparison. The current profile is `qwen4-r61-bsq.gguf` + `qwen4-r61-bsq.drafthead` (BSQ4Dense dense/output, IQ4_XS/Q4_K routed experts, built-in MTP), 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
 
 ```text
-JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1
+JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1,JANAS_TUNE=0,JANAS_BLOCK_THREADS=19
 ```
 
-More details: [FORK.md](FORK.md) and [BENCHMARKS.md](BENCHMARKS.md).
+R63 adds a startup gate that waits for the saved expert cache before listening, QSA indexer q/k projection merge and RoPE reuse, parallel QSA block scoring, guarded adaptive decode prefetch, and conservative sampled-MTP chain adaptation (`JANAS_DRAFT_ADAPT=0` turns it off; greedy stays at confidence 0.7 / 4 drafts). It does not save or restore a previous first-prompt prefix. R61 added BSQ4Dense GPU prefill; R62 added PLE read-only mapping and HC/MoE/QSA CPU decode scheduling.
+
+More details: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md) and [INSTALL.md](INSTALL.md).
 
 ## Three-way comparison
 
-Same machine: Intel Core Ultra 7 155H, Intel Arc iGPU, 32 GB shared memory, Windows 11; same Qwen4 UD-IQ4_XS GGUF with MTP q8, temperature 0 and thinking off.
+Same machine: Intel Core Ultra 7 155H, Intel Arc iGPU, 32 GB shared memory, Windows 11; temperature 0 and thinking off. The two official columns are historical numbers from the R48 comparison on the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF; R64 uses the fork's `qwen4-r61-bsq.gguf` (BSQ4Dense dense/output + IQ4_XS/Q4_K experts), so cross-model columns are a reference, not a bit-identical comparison. The R48 model had PPL 4.1364; the R61/R63 BSQ4Dense model has PPL 4.4012.
 
-Versions: Janas official `2026-12-16` / `e4dd00d`; inferzero official `2026.12.25.01` / `c4276a48` (source `91b0ec67`); R48 commit `36cd0cc`.
+Versions: Janas official `2026-12-16` / `e4dd00d`; inferzero official `2026.12.25.01` / `c4276a48` (source `91b0ec67`); R64 source commits `4846a08` + `5ff8c6f` + `5c0a864` + `20cf553` + release docs (tag `r63-13g`).
 
-| Category | Metric | Janas 2026-12-16 | inferzero 2026.12.25.01 | R48 |
+| Category | Metric | Janas 2026-12-16 | inferzero 2026.12.25.01 | R64 |
 |---|---|---:|---:|---:|
-| **Prefill** | 8K prefill (tok/s) | 81.1 | 313.8 | 287.6 |
-| **Prefill** | 110K needle (tok/s) | — | 228.5 | 185.8 |
-| **Decode** | 128K temp0 plan (tok/s) | 29.39 | 17.95 | 26.36 |
-| **Decode** | 128K temp0 code (tok/s) | 36.42 | 21.28 | 37.00 |
-| **Decode** | 128K temp0 prose (tok/s) | 25.76 | 17.87 | 26.11 |
-| **Decode** | 128K temp0 edit (tok/s) | 31.90 | 22.16 | 29.60 |
-| **Decode** | 128K temp0 four-prompt geometric mean (tok/s) | 30.62 | 19.72 | 29.47 |
-| **Decode** | 6.8K depth median (tok/s) | 19.62 | 16.44 | 20.23 |
-| **Accuracy** | PPL | 4.1967 | — | 4.1364 |
+| **Prefill** | 8K prefill (tok/s) | 81.1 | 313.8 | 304.5 |
+| **Prefill** | 110K needle (tok/s) | — | 228.5 | 187.0 |
+| **Decode** | 128K temp0 plan (tok/s) | 29.39 | 17.95 | 33.53 |
+| **Decode** | 128K temp0 code (tok/s) | 36.42 | 21.28 | 50.87 |
+| **Decode** | 128K temp0 prose (tok/s) | 25.76 | 17.87 | 34.86 |
+| **Decode** | 128K temp0 edit (tok/s) | 31.90 | 22.16 | 41.62 |
+| **Decode** | 128K temp0 four-prompt geometric mean (tok/s) | 30.62 | 19.72 | 39.66 |
+| **Decode** | 6.8K depth median (tok/s) | 19.62 | 16.44 | 32.45 |
+| **Accuracy** | PPL | 4.1967 | — | 4.4012 ± 0.3005 |
 | **Accuracy** | quality passed (/3) | 3 | 3 | 3 |
 | **Accuracy** | numerics passed (/4) | 4 | 4 | 4 |
 | **Accuracy** | long-numerics answer | 536 | 536 | 536 |
 | **Accuracy** | 2000 needle passed (1=pass) | 1 | 1 | 1 |
-| **Memory** | startup Commit (GB) | 28.00 | 17.63 | 18.09 |
-| **Memory** | gate Commit peak (GB) | 28.73 | 18.50 | 19.99 |
-| **Memory** | gate Available low (GB) | 5.17 | 5.59 | 3.60 |
-| **CPU** | decode hot average (%) | 63.05 | 4.9 | 61.85 |
+| **Memory** | startup Commit (GB) | 28.00 | 17.63 | 17.47 |
+| **Memory** | gate Commit peak (GB) | 28.73 | 18.50 | 19.77 |
+| **Memory** | gate Available low (GB) | 5.17 | 5.59 | 4.14 |
+| **CPU** | decode hot average (%) | 63.05 | 4.9 | 83.9 |
 
-Janas official ran its upstream 32K context profile with the H10 GGUF, cache 13, automatic MTP and no fork environment variables. That is why 110K needle has no value, and its edit answer was 180 tokens against 146 for R48. inferzero ran Balanced mode without Fast, 128K context, MTP and its default 4096 chunk; it has no PPL interface, its first start spends 659 seconds on a one-time kernel warm-up, its times are client wall-clock, and its output text is different. R48 ran its own 128K/cache 13 profile; its gate peak includes the 110K needle run, and after the 2000-token check it sits at 19.62 GB Commit and 4.01 GB Available. CPU for Janas and R48 comes from monitor CPU time over 22 logical cores; for inferzero it comes from 3-second Windows CPU sampling over its warm short-decode windows. Memory comes from the same machine's fuse sampler; startup Commit is the snapshot after preload. Raw runs and the full regression are in `rounds/REPORT-20261226-R48.md` of my local work repo.
+R64's gate peak of 19.77 GB occurs at the end of the 110K needle when keep-disk saves a 1.43 GiB conversation snapshot; the write finishes and Commit returns to about 19.1 GB. The steady startup Commit is 17.47 GB. This is the known R63/R64 temporary allocation, not steady context memory. Janas official ran its upstream 32K profile with the H10 GGUF; inferzero ran Balanced mode without Fast and its times are client wall-clock. Raw runs, the R64 regression and the peak investigation are in `rounds\REPORT-20261228-R64.md`, `rounds\REPORT-20261228-R63.md` and `results\r64-*`.
 
 ## Acknowledgements
 

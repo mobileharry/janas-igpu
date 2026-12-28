@@ -2,6 +2,20 @@
 
 Janas-LLM runs large mixture-of-experts language models on ordinary computers: the model's weights stay on disk and the experts each token needs are streamed from an NVMe SSD, with the useful ones kept in memory. This file explains how to build it, prepare a model, chat with it and measure your machine.
 
+## janas-igpu fork release (Windows x64)
+
+This fork's R63/R64 Windows release is separate from upstream Janas's `.jns` instructions below. It uses `qwen4-r61-bsq.gguf` plus `qwen4-r61-bsq.drafthead` directly from GGUF (no conversion), 128K context, 13 GiB expert cache, the existing w64devkit + Vulkan SDK toolchain, and the environment block in `README.md` / `start-qwen4-r63.bat`. The release package includes `janas\janas-server.exe`, `janas\janas-perf.exe`, `README-RELEASE.md`, `MILESTONE.md`, `start-qwen4-r63.bat`, a clean `cache\janas\` calibration copy and `models\README.txt`; model weights are not included.
+
+Release preflight and calibration:
+
+1. Confirm 32 GB RAM, Windows 10/11 x64, Intel Arc/Vulkan 1.3 driver, about 35 GB free NVMe space for the model and the 13 GiB cache.
+2. Put `qwen4-r61-bsq.gguf` and `qwen4-r61-bsq.drafthead` together, normally in `models\`; verify sizes and SHA-256 lists in `models\README.txt`. The drafthead is found automatically beside the model.
+3. Start with `start-qwen4-r63.bat "path\to\qwen4-r61-bsq.gguf"`; wait until `/health` reports `state=ready` with `preload.done == preload.total` (the port opens only after the saved expert cache preloads), then check `/v1/models` at `http://127.0.0.1:8092/v1/models`.
+4. The release ships `cache\janas\` calibration for the 155H test machine (`tuned=2 / hardware=same`). On different hardware run `janas-server.exe ... --calibrate` or POST `/janas/calibration` (takes minutes); do not trust speed numbers with `not calibrated` or `hardware=changed`.
+5. No `--fast` and no precision reduction; keep 19 compute threads and `JANAS_SCOPED_RT` off on the 155H. Production 8080/C1 is untouched.
+
+See `README-RELEASE.md` in the release folder for the full hardware/software table, three-way comparison, precheck commands, model hashes, tools and known behaviour (including the 20.54 GB transient keep-disk peak).
+
 ## Requirements
 
 - **Linux on x86-64**, or **Windows 10 (1903 or later) and 11 on x86-64**: the binary package of each release, or a build made on Linux with MinGW-w64 or on Windows with MSYS2 (below).

@@ -1099,16 +1099,12 @@ static float adaptive_draft_conf(struct janas_llm_session *s)
     if (!s->draft_adapt || s->draft_conf_fixed ||
         s->o.temperature <= 0.05f || s->draft_acc_seen < 4)
         return s->draft_min_conf;
-    /* Sampling only: with a high recent acceptance the longer chain is
-       worth verifying (lower cutoff, at most the usual 4 drafts); with low
-       acceptance stop sooner so a failed block reads fewer experts. */
+    /* Sampling only: never lower the 0.7 cutoff (longer chains read more
+       experts and slowed the Web prompt), but with low recent acceptance
+       stop sooner so a failed block does less work. */
     float a = s->draft_acc_ewma;
-    if (a >= 0.65f) {
-        float t = (a - 0.65f) / 0.25f;
-        if (t > 1.0f)
-            t = 1.0f;
-        return 0.70f - 0.20f * t;
-    }
+    if (a >= 0.65f)
+        return 0.70f;
     float t = (0.65f - a) / 0.20f;
     if (t > 1.0f)
         t = 1.0f;

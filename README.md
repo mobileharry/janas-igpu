@@ -14,6 +14,18 @@ R64 adds a startup gate that waits for the saved expert cache before listening, 
 
 More details: [FORK.md](FORK.md), [BENCHMARKS.md](BENCHMARKS.md) and [INSTALL.md](INSTALL.md).
 
+## R64 environment and model preparation
+
+R64's model is not an arbitrary GGUF. The base weights are the official Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` two-shard GGUF, repacked locally into the single-file `qwen4-r61-bsq.gguf` (BSQ4Dense/BSQ4G128 dense/output, source IQ4_XS/Q4_K routed experts, source indexer `q_proj`/`k_proj`, built-in MTP) plus the compact `qwen4-r61-bsq.drafthead`. The 31.5 GB `qwen4-r61-bsq.gguf` is not included in this repository or release archive and must be generated locally; the 26 MB tested `qwen4-r61-bsq.drafthead` is shipped in the release archive's `models\`. Exact source hashes, commands and output hashes are in [docs/MODEL-GENERATION.md](docs/MODEL-GENERATION.md).
+
+Environment preparation used for R64 (downloadable prerequisites are not bundled):
+
+- Hardware/OS: Intel Core Ultra 7 155H (16 cores / 22 threads), Intel Arc Graphics, 32 GB shared memory, Windows 11 build 26300, Intel graphics driver 32.0.101.9261, Vulkan 1.3; about 35 GB free NVMe for running, or about 95 GB free while generating the model.
+- Build/script tools (download yourself; not bundled): w64devkit GCC 16.2.0 / MinGW-w64 (`https://github.com/skeeto/w64devkit/releases`), Vulkan SDK / `glslangValidator` 16.7.0 (`https://vulkan.lunarg.com/sdk/home`, standalone glslang at `https://github.com/KhronosGroup/glslang/releases`), Git for Windows / MSYS bash (`https://git-scm.com/download/win`), Windows PowerShell 5.1 (built into Windows 10/11), Python 3.14.3 (`https://www.python.org/downloads/windows/`, merge and regression scripts only; `janas-server.exe` does not need Python).
+- Self-made model tools shipped in the release's `model-tools\`: `repack_qwen4.exe`, `make_draft_head.exe`, `make_draft_vocab.exe`, `make_draft_from_gguf.exe`, `make_r61_hybrid.py`, `draft-vocab-cjk23803.txt`, and `blockspec-src\` with its build script. The release contains only self-made files (plus upstream Janas binaries/docs/licenses); Python, compilers, Vulkan SDK, Git, drivers and the source model must be obtained separately as listed above and in [docs/MODEL-GENERATION.md](docs/MODEL-GENERATION.md).
+- Runtime: `start-qwen4-r64.bat` with 128K context, 13 GiB expert cache, port 8092, prompt-on auto and the environment list above; `JANAS_SCOPED_RT` off, no `--fast`.
+- Calibration: the release copies `cache\janas\` from `tools\janas-igpu-r43-mjh-cal\cache\janas\` (`tuned=2 / hardware=same`, no `keep-*` KV cache); recalibrate on different hardware.
+
 ## Three-way comparison
 
 Same machine: Intel Core Ultra 7 155H, Intel Arc iGPU, 32 GB shared memory, Windows 11; temperature 0 and thinking off. The two official columns are historical numbers from the R48 comparison on the H10 `Qwen4-35B-A3B-UD-IQ4_XS` GGUF; R64 uses the fork's `qwen4-r61-bsq.gguf` (BSQ4Dense dense/output + IQ4_XS/Q4_K experts), so cross-model columns are a reference, not a bit-identical comparison. The R48 model had PPL 4.1364; the R61/R62 BSQ4Dense model has PPL 4.4012.

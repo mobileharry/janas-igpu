@@ -656,6 +656,7 @@ struct janas_llm_model {
        never, 1 after a block that missed many experts (pfb_on), 2 always
        (JANAS_PREFETCH_PREFILL=0, unset, =2) */
     int pfb_mode, pfb_on;
+    int pfd_on; /* decode blocks: next pass reads ahead after a pass missed */
     uint64_t warm_experts; /* experts preloaded at open from the profile */
     double warm_seconds;
 
@@ -1119,6 +1120,13 @@ int janas_m_ple_inputs(struct janas_llm_model *m, const int32_t *tokens,
 void janas_m_bf16_product(struct janas_llm_model *m, const uint16_t *w,
                           const float *x, float *y, uint32_t rows,
                           uint32_t cols, uint32_t n, float scale);
+/* two BF16 matrices over the same rows in one CPU pool dispatch (small
+   decode batches); block paths keep janas_m_bf16_product */
+void janas_m_bf16_products2(struct janas_llm_model *m, const uint16_t *w1,
+                            const float *x, float *y1, uint32_t rows1,
+                            const uint16_t *w2, float *y2, uint32_t rows2,
+                            uint32_t cols, uint32_t n, float scale1,
+                            float scale2);
 /* the same for Q8_0 weights, x kept as it is (janas_q8w_dot): the CPU's,
    the same bits whatever the threads */
 void janas_m_q8w_product(struct janas_llm_model *m, const void *w,

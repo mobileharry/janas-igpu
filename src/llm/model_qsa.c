@@ -864,6 +864,41 @@ struct q_block_par {
     atomic_uint next;
 };
 
+/* Block scores shared out over (token, 64-block chunk) tasks, then one
+   q_positions per token in a second dispatch. Per-block dot products keep
+   the same scalar order as one thread per token. */
+struct q_block_prep {
+    struct q_block_par *par;
+    atomic_uint next;
+    uint32_t chunks;
+};
+
+static void q_block_score_worker(void *arg, int tid, int n_threads)
+{
+    (void)tid;
+    (void)n_threads;
+    struct q_block_prep *q = arg;
+    struct q_block_par *a = q->par;
+    struct janas_llm_model *m = a->m;
+    uint32_t r = m->ix_ratio, keep = m->ix_top / r, nh = m->ix_heads,
+             d = m->ix_dim, total = a->n * q->chunks;
+    for (;;) {
+        uint32_t it = atomic_fetch_add_explicit(&q->next, 1u,
+                                                memory_order_relaxed);
+        if (it >= total)
+            break;
+        uint32_t i = it / q->chunks, c = it % q->chunks;
+        uint32_t j = a->r0 + i, p = a->pos0 + i, blocks = (p + 1) / r;
+        if (blocks <= keep)
+            continue;
+        uint32_t b0 = c * 64, b1 = b0 + 64 < blocks ? b0 + 64 : blocks;
+        if (b0 >= b1)
+            continue;
+        block_scores(m, a->pool, m->ix_qs + (size_t)j * nh * d, b0, b1,
+                     m->ix_scr[i].score);
+    }
+}
+
 static void q_block_prep_worker(void *arg, int tid, int n_threads)
 {
     (void)n_threads;
@@ -872,16 +907,13 @@ static void q_block_prep_worker(void *arg, int tid, int n_threads)
     uint32_t tidx = (uint32_t)tid;
     if (tidx >= 8 || tidx >= a->n)
         return;
-    uint32_t i = tidx, r = m->ix_ratio, keep = m->ix_top / r,
-             nh = m->ix_heads, d = m->ix_dim;
-    uint32_t j = a->r0 + i, p = a->pos0 + i, blocks = (p + 1) / r;
+    uint32_t i = tidx, r = m->ix_ratio, keep = m->ix_top / r;
+    uint32_t p = a->pos0 + i, blocks = (p + 1) / r;
     if (blocks <= keep) {
         a->npos[i] = 0;
         return;
     }
     struct janas_qsa_scr *s = &m->ix_scr[i];
-    block_scores(m, a->pool, m->ix_qs + (size_t)j * nh * d, 0, blocks,
-                 s->score);
     a->npos[i] = q_positions(m, p, s->score, s->tmp, s->pos);
 }
 
@@ -1063,15 +1095,40 @@ static void qsa_piece(struct janas_llm_model *m, const struct layer *ly,
     uint32_t d = m->ix_dim, r = m->ix_ratio, nh = m->ix_heads;
     size_t nbk = (m->n_ctx + r - 1) / r;
     uint16_t *raw = sq->ix_raw + (size_t)ly->slot * m->n_ctx * d;
+    /* The indexer queries share one position's rotation: the frequencies
+       are made once (same janas_powf arguments as rope_at), and each token's
+       sincos is reused by all its heads, keeping the same bits. */
+    uint32_t half = m->n_rot / 2;
+    float invf[256], cs[256], sn[256];
+    int fast_rope = half > 0 && half <= 256;
+    if (fast_rope)
+        for (uint32_t e = 0; e < half; e++)
+            invf[e] = janas_powf(m->rope_base,
+                                 -2.0f * (float)e / (float)m->n_rot);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t j = r0 + i;
         for (uint32_t k = 0; k < d; k++)
             raw[(size_t)(pos0 + i) * d + k] =
                 janas_fp32_to_fp16(m->ix_kb[(size_t)j * d + k]);
+        if (fast_rope) {
+            float p = (float)(pos0 + i);
+            for (uint32_t e = 0; e < half; e++) {
+                float theta = p * invf[e];
+                janas_sincosf(theta, &sn[e], &cs[e]);
+            }
+        }
         for (uint32_t h = 0; h < nh; h++) {
             float *q = m->ix_qs + ((size_t)j * nh + h) * d;
             rms_norm(q, q, f32(m, ly->ix_qn), d, m->eps);
-            rope_at(m, q, pos0 + i);
+            if (fast_rope) {
+                for (uint32_t e = 0; e < half; e++) {
+                    float a = q[e], b = q[e + half];
+                    q[e] = a * cs[e] - b * sn[e];
+                    q[e + half] = a * sn[e] + b * cs[e];
+                }
+            } else {
+                rope_at(m, q, pos0 + i);
+            }
         }
     }
     /* the blocks this call completed, or wrote again */
@@ -1105,6 +1162,12 @@ static void qsa_piece(struct janas_llm_model *m, const struct layer *ly,
                                      .pos0 = pos0,
                                      .step = step};
             atomic_init(&qb.next, 0);
+            uint32_t maxb = (pos0 + n) / m->ix_ratio;
+            uint32_t chunks = (maxb + 63) / 64;
+            struct q_block_prep qp = {
+                .par = &qb, .chunks = chunks ? chunks : 1};
+            atomic_init(&qp.next, 0);
+            janas_pool_run(m->compute, q_block_score_worker, &qp);
             janas_pool_run(m->compute, q_block_prep_worker, &qb);
             janas_pool_run(m->compute, q_block_par_worker, &qb);
             return;
@@ -1166,10 +1229,9 @@ void janas_m_qsa(struct janas_llm_model *m, const struct layer *ly, uint32_t n,
             m->ix_xb[i] = janas_m_round_bf16(m->xn[i]);
         ix_in = m->ix_xb;
     }
-    janas_m_bf16_product(m, data(m, ly->ix_k), ix_in, m->ix_kb, d, dm, n,
-                         1.0f);
-    janas_m_bf16_product(m, data(m, ly->ix_q), ix_in, m->ix_qs, nh * d, dm, n,
-                         1.0f);
+    janas_m_bf16_products2(m, data(m, ly->ix_k), ix_in, m->ix_kb, d,
+                           data(m, ly->ix_q), m->ix_qs, nh * d, dm, n, 1.0f,
+                           1.0f);
     /* then each piece on its own sequence's keys (janas_llm_model_forward_
        parts); one on m->cur otherwise */
     if (janas_m_on_cur(m)) {

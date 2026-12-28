@@ -730,6 +730,9 @@ int janas_llm_model_forward(struct janas_llm_model *m, const int32_t *tokens,
         prefetch_decide(m, &c0, &c1);
     if (r == 0 && n >= PFB_MIN_N && m->pfb_mode == 1)
         prefetch_block_decide(m, &c0, &c1);
+    if (r == 0 && n >= 2 && n <= 8)
+        m->pfd_on = (c1.misses - c0.misses) +
+                        (c1.prefetch_used - c0.prefetch_used) > 0;
     janas_m_arena_to_gpu(m);
     return r;
 }
@@ -772,6 +775,16 @@ static int std_layer(struct janas_llm_model *m, uint32_t l, uint32_t n,
         janas_m_prefetch(m, l);
     else if (m->pfb_on && n >= PFB_MIN_N && l + 1 < m->n_layer && prefetch)
         janas_m_prefetch_block(m, l, n);
+    else if (prefetch && l + 1 < m->n_layer && n >= 2 && n <= 8 &&
+             pos0 >= 1024) {
+        static int dec = -1;
+        if (dec < 0) {
+            const char *e = getenv("JANAS_PREFETCH_DECODE");
+            dec = e ? atoi(e) : 1; /* 1: after a pass that missed; 2: always */
+        }
+        if (dec == 2 || (dec == 1 && m->pfd_on))
+            janas_m_prefetch_block(m, l, n);
+    }
     janas_m_norm_quant(m, f32(m, ly->ffn_norm), 0, n);
     if (m->npu)
         janas_m_npu_calib(m, 1, l, m->xn, n, dm, dm);

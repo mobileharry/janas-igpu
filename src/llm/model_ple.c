@@ -117,6 +117,68 @@ static void bf16_rest(void *ctx, uint32_t r0)
     atomic_store(&r->b->next, 0); /* all of it, if the NPU fails */
 }
 
+/* Two BF16 matrices over the same activation rows, one row queue and one
+   pool dispatch: the qwen4exp QSA indexer's key and query projections.
+   Same row workers and bits as janas_m_bf16_product called twice. */
+struct bf16_job2 {
+    atomic_uint next;
+    const uint16_t *w[2];
+    float *y[2];
+    const float *x;
+    uint32_t rows[2], cols, n;
+    float scale[2];
+};
+
+static void bf16_worker2(void *arg, int tid, int n_threads)
+{
+    (void)tid;
+    struct bf16_job2 *b = arg;
+    uint32_t total = b->rows[0] + b->rows[1];
+    for (;;) {
+        uint32_t r1, r0 = claim_rows(&b->next, total, n_threads, &r1);
+        if (r0 >= total)
+            break;
+        if (r0 < b->rows[0]) {
+            uint32_t e = r1 < b->rows[0] ? r1 : b->rows[0];
+            janas_bf16_rows_n(b->w[0] + (size_t)r0 * b->cols, b->cols, b->x,
+                              b->cols, b->n, e - r0, b->y[0] + r0,
+                              b->rows[0], b->scale[0]);
+        }
+        if (r1 > b->rows[0]) {
+            uint32_t q0 = r0 > b->rows[0] ? r0 - b->rows[0] : 0;
+            uint32_t q1 = r1 - b->rows[0];
+            janas_bf16_rows_n(b->w[1] + (size_t)q0 * b->cols, b->cols, b->x,
+                              b->cols, b->n, q1 - q0, b->y[1] + q0,
+                              b->rows[1], b->scale[1]);
+        }
+    }
+}
+
+void janas_m_bf16_products2(struct janas_llm_model *m, const uint16_t *w1,
+                            const float *x, float *y1, uint32_t rows1,
+                            const uint16_t *w2, float *y2, uint32_t rows2,
+                            uint32_t cols, uint32_t n, float scale1,
+                            float scale2)
+{
+    struct janas_gpu *g = janas_m_gpu(m, 0);
+    /* block GPU/NPU paths and long prompts keep the existing product path;
+       decode-sized CPU calls share one dispatch */
+    if (n > 8 || g || m->npu || !m->compute) {
+        janas_m_bf16_product(m, w1, x, y1, rows1, cols, n, scale1);
+        janas_m_bf16_product(m, w2, x, y2, rows2, cols, n, scale2);
+        return;
+    }
+    struct bf16_job2 b = {.w = {w1, w2},
+                          .y = {y1, y2},
+                          .x = x,
+                          .rows = {rows1, rows2},
+                          .cols = cols,
+                          .n = n,
+                          .scale = {scale1, scale2}};
+    atomic_init(&b.next, 0);
+    janas_pool_run(m->compute, bf16_worker2, &b);
+}
+
 void janas_m_bf16_product(struct janas_llm_model *m, const uint16_t *w,
                           const float *x, float *y, uint32_t rows,
                           uint32_t cols, uint32_t n, float scale)

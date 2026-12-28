@@ -4,7 +4,7 @@
 
 Janas itself stays under GPL-3.0-or-later. Some of the prefill code, data layouts and GPU kernels come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors). Its license and notice are in `docs/inferzero/`, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 
-**Current milestone: R64 (R63 13GiB 128K milestone regression)**, source commits `4846a08` + `5ff8c6f` + `5c0a864` + `20cf553` + release docs (tag `r63-13g`), tag `r63-13g`. R64 is the unattended regression round for R63: it fixed the env-name registration missed by `test_words` (`JANAS_PREFETCH_DECODE`, `JANAS_MTP_BATCH_FULL`), reran all local gates and benchmarks, and added the release documentation and three-way comparison. The current profile is `qwen4-r61-bsq.gguf` + `qwen4-r61-bsq.drafthead` (BSQ4Dense dense/output, IQ4_XS/Q4_K routed experts, built-in MTP), 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
+**Current milestone: R64 (R63 13GiB 128K milestone regression)**, source commits `4846a08` + `5ff8c6f` + `5c0a864` + `20cf553` + release docs, tag `r63-13g`. R64 is the unattended regression round for R63: it fixed the env-name registration missed by `test_words` (`JANAS_PREFETCH_DECODE`, `JANAS_MTP_BATCH_FULL`), reran all local gates and benchmarks, and added the release documentation and three-way comparison. The current profile is `qwen4-r61-bsq.gguf` + `qwen4-r61-bsq.drafthead` (BSQ4Dense dense/output, IQ4_XS/Q4_K routed experts, built-in MTP), 128K context, 13 GiB expert cache, GPU block prefill and CPU decode. Launch environment:
 
 ```text
 JANAS_CHUNK_PREFILL=1,JANAS_CHUNK_SIZE=512,JANAS_PREFILL_GROUP=64,JANAS_MTP_SAMPLED=1,JANAS_GPU_TOKEN=0,JANAS_GPU_BLOCK=1,JANAS_MOE_JOIN=1,JANAS_TUNE=0,JANAS_BLOCK_THREADS=19
@@ -40,7 +40,7 @@ Versions: Janas official `2026-12-16` / `e4dd00d`; inferzero official `2026.12.2
 | **Memory** | gate Available low (GB) | 5.17 | 5.59 | 4.14 |
 | **CPU** | decode hot average (%) | 63.05 | 4.9 | 83.9 |
 
-R64's gate peak of 19.77 GB occurs at the end of the 110K needle when keep-disk saves a 1.43 GiB conversation snapshot; the write finishes and Commit returns to about 19.1 GB. The steady startup Commit is 17.47 GB. This is the known R63/R64 temporary allocation, not steady context memory. Janas official ran its upstream 32K profile with the H10 GGUF; inferzero ran Balanced mode without Fast and its times are client wall-clock. Raw runs, the R64 regression and the peak investigation are in `rounds\REPORT-20261228-R64.md`, `rounds\REPORT-20261228-R63.md` and `results\r64-*`.
+R64's 10-second gate sampling peak is 19.77 GB; the 200 ms R63 check confirmed a ~20.54 GB transient at the 110K needle end while keep-disk copies a 1.43 GiB conversation state, returning to about 19.1 GB after the write. The steady startup Commit is 17.47 GB. This is the known R63/R64 temporary allocation, not steady context memory. Janas official ran its upstream 32K profile with the H10 GGUF; inferzero ran Balanced mode without Fast and its times are client wall-clock. Raw runs, the R64 regression and the peak investigation are in `rounds\REPORT-20261228-R64.md`, `rounds\REPORT-20261228-R63.md` and `results\r64-*`.
 
 ## Acknowledgements
 

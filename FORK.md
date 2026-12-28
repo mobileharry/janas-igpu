@@ -1,8 +1,8 @@
-# janas-igpu — fork notes
+# Janas-iGPU — fork notes
 
 ## What this repo is
 
-`janas-igpu` is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. I maintain it for Intel integrated GPUs, mainly on a Core Ultra 7 155H with Arc Graphics, 32 GB shared memory and Windows 11, running Qwen4-35B-A3B.
+**Janas-iGPU** is an unofficial fork of [Janas-LLM](https://github.com/prabanta-dev/janas) by Maurizio "camauri" Cammalleri. I maintain it for Intel integrated GPUs, mainly on a Core Ultra 7 155H with Arc Graphics, 32 GB shared memory and Windows 11, running Qwen4-35B-A3B.
 
 The upstream engine stays under GPL-3.0-or-later. Parts of the prefill code come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors); `docs/inferzero/` keeps its license and notice, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 

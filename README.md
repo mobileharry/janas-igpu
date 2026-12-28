@@ -1,6 +1,6 @@
-# Janas
+# Janas-iGPU
 
-`janas-igpu` is an unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16). I'm [Harry Chen](https://gitee.com/iamharry), and I use it on a Core Ultra 7 155H with Arc Graphics, 32 GB shared memory and Windows 11 to run Qwen4-35B-A3B with a 128K context. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) and [Gitee](https://gitee.com/iamharry/janas-igpu).
+**Janas-iGPU** is an unofficial fork of [prabanta-dev/janas](https://github.com/prabanta-dev/janas) for Intel integrated GPUs, based on upstream `e4dd00d` (Release 2026-12-16). I'm [Harry Chen](https://gitee.com/iamharry), and I use it on a Core Ultra 7 155H with Arc Graphics, 32 GB shared memory and Windows 11 to run Qwen4-35B-A3B with a 128K context. Repositories: [GitHub](https://github.com/mobileharry/janas-igpu) and [Gitee](https://gitee.com/iamharry/janas-igpu).
 
 Janas itself stays under GPL-3.0-or-later. Some of the prefill code, data layouts and GPU kernels come from [inferzero](https://github.com/rizagp/inferzero) under Apache-2.0 (Copyright the inferzero authors). Its license and notice are in `docs/inferzero/`, and [docs/INFERZERO-PORT.md](docs/INFERZERO-PORT.md) lists the adapted files. This is not a fork of inferzero.
 

@@ -1,4 +1,4 @@
-# janas-igpu benchmarks
+# Janas-iGPU benchmarks
 
 These are local numbers from my Core Ultra 7 155H laptop (Arc iGPU, 32 GB shared memory, Windows 11), not an upstream janas-bench report.
 

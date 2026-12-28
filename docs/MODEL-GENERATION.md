@@ -41,7 +41,7 @@ R64 was built and tested on this machine. The release archive contains only self
 | Runtime flags | `--ctx 131072 --cache 13 --name qwen4-35b --port 8092 --prompt-on auto`; no `--fast`, no precision reduction, `JANAS_SCOPED_RT` off | Documented here and in `start-qwen4-r64.bat` |
 | Model preparation tools | Self-made files in the release's `model-tools\`: `bin\repack_qwen4.exe`, `bin\make_draft_head.exe`, `bin\make_draft_vocab.exe`, `bin\make_draft_from_gguf.exe`, `make_r61_hybrid.py`, `draft-vocab-cjk23803.txt`, and `blockspec-src\` with its build script | Bundled in the R64 release because they are local tools not available on the public internet |
 
-The Janas fork itself is built on Windows with the existing w64devkit + Git/MSYS bash environment:
+Janas-iGPU itself is built on Windows with the existing w64devkit + Git/MSYS bash environment:
 
 ```powershell
 $env:PATH='D:\Program Files\Git\usr\bin;D:\Work\llm\tools\w64devkit\bin;D:\Work\llm\tools\VulkanSDK\Bin;' + $env:PATH

@@ -927,6 +927,8 @@ static int forward(struct janas_llm_model *m, const int32_t *tokens, uint32_t n,
     }
     /* qwen4exp: its layers on the streams of the residual (model_hc.c) */
     if (m->hc_n) {
+        if (n <= 16)
+            janas_m_hc_ple_prefetch(m, tokens, n, pos0);
         if (janas_m_hc_layers(m, tokens, n, pos0) != 0)
             return -1;
         goto output;

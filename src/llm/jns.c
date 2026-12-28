@@ -15,6 +15,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 /* Largest header + tables prefix the reader accepts, to bound allocations. */
 #define MAX_TABLES_BYTES ((uint64_t)256 << 20)
@@ -804,6 +813,128 @@ int janas_jns_pread(const struct janas_jns *j, void *dst, size_t n,
         done += (size_t)r;
     }
     return 0;
+}
+
+int janas_jns_map_tensor(struct janas_jns *j, const struct janas_jns_tensor *t,
+                         struct janas_map *out)
+{
+    if (!j || !t || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    int fd = -1;
+    uint64_t off = 0, bytes = 0;
+    if (j->gg) {
+        if (janas_gg_tensor_file(j->gg, t->name, &fd, &off, &bytes) != 0)
+            return -1;
+    } else {
+        fd = j->fd;
+        off = t->offset;
+        bytes = t->bytes;
+    }
+    if (fd < 0 || bytes == 0 || bytes != t->bytes)
+        return -1;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint64_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity
+                                               : 65536;
+    uint64_t delta = off & (gran - 1), base_off = off - delta;
+    HANDLE hfile = (HANDLE)_get_osfhandle(fd);
+    if (hfile == INVALID_HANDLE_VALUE)
+        return -1;
+    HANDLE hm = CreateFileMappingW(hfile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hm)
+        return -1;
+    SIZE_T want = (SIZE_T)(delta + bytes);
+    void *view = MapViewOfFile(hm, FILE_MAP_READ, (DWORD)(base_off >> 32),
+                               (DWORD)base_off, want);
+    if (!view) {
+        CloseHandle(hm);
+        return -1;
+    }
+    out->view = view;
+    out->handle = hm;
+    out->len = want;
+    out->ptr = (const uint8_t *)view + delta;
+    return 0;
+#else
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0)
+        pg = 4096;
+    uint64_t delta = off & ((uint64_t)pg - 1), base_off = off - delta;
+    size_t want = (size_t)(delta + bytes);
+    void *view = mmap(NULL, want, PROT_READ, MAP_PRIVATE, fd, (off_t)base_off);
+    if (view == MAP_FAILED)
+        return -1;
+    out->view = view;
+    out->handle = NULL;
+    out->len = want;
+    out->ptr = (const uint8_t *)view + delta;
+    return 0;
+#endif
+}
+
+void janas_jns_unmap_tensor(struct janas_jns *j, struct janas_map *m)
+{
+    (void)j;
+    if (!m || !m->view)
+        return;
+#ifdef _WIN32
+    UnmapViewOfFile(m->view);
+    if (m->handle)
+        CloseHandle((HANDLE)m->handle);
+#else
+    munmap(m->view, m->len);
+#endif
+    memset(m, 0, sizeof(*m));
+}
+
+void janas_prefetch_rows(const uint8_t *base, const uint32_t *rows,
+                         uint32_t n, size_t rb)
+{
+    if (!base || !rows || !n || !rb)
+        return;
+#ifdef _WIN32
+    typedef struct {
+        void *VirtualAddress;
+        size_t NumberOfBytes;
+    } pf_range;
+    typedef BOOL(WINAPI *prefetch_fn)(HANDLE, ULONG_PTR, pf_range *, ULONG);
+    static prefetch_fn fn;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        fn = (prefetch_fn)(void *)GetProcAddress(
+            GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory");
+    }
+    if (!fn)
+        return;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint64_t page = si.dwPageSize ? si.dwPageSize : 4096;
+    pf_range r[96];
+    ULONG_PTR cnt = 0;
+    for (uint32_t i = 0; i < n && cnt < 96; i++) {
+        const uint8_t *p = base + rows[i] * rb;
+        uintptr_t a = (uintptr_t)p & ~(uintptr_t)(page - 1);
+        uintptr_t e = ((uintptr_t)p + rb + page - 1) & ~(uintptr_t)(page - 1);
+        r[cnt].VirtualAddress = (void *)a;
+        r[cnt].NumberOfBytes = (SIZE_T)(e - a);
+        cnt++;
+    }
+    if (cnt)
+        fn(GetCurrentProcess(), cnt, r, 0);
+#else
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0)
+        pg = 4096;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *p = base + rows[i] * rb;
+        uintptr_t a = (uintptr_t)p & ~(uintptr_t)(pg - 1);
+        uintptr_t e = ((uintptr_t)p + rb + pg - 1) & ~(uintptr_t)(pg - 1);
+        madvise((void *)a, e - a, MADV_WILLNEED);
+    }
+#endif
 }
 
 void janas_jns_close(struct janas_jns *j)

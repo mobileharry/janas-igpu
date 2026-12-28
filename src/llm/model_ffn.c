@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
 
 #include "attention.h"
 #include "common/pool.h"
@@ -91,6 +92,8 @@ struct act_job {
     struct janas_llm_model *m;
     uint32_t n;
     uint32_t parts; /* > 0: each pair's blocks of the rotation apart */
+    uint32_t chunks; /* > 0: 256-wide chunks of every pair, same width */
+    atomic_uint next;
 };
 
 #if defined(__x86_64__)
@@ -158,6 +161,55 @@ static void act_parts_worker(void *arg, int tid, int n_threads)
         }
         janas_hadamard_quantize_part(&m->hd, h, m->hq + g * stride / JANAS_QK,
                                      ff, 0, 1, o, o + b);
+    }
+}
+
+/* Blockspec's phase-2 work split further: for a plain SiLU FFN whose pairs
+   all have the same width a multiple of 256, every 256-wide block of gate/
+   up is independent (SiLU per element, Q8_K per block), so all threads
+   share the pairs and the pairs' blocks instead of one thread a pair. */
+static uint32_t act_chunks(const struct janas_llm_model *m, uint32_t n)
+{
+    uint32_t most = 0;
+    if (m->hd.block || m->moe_gu_scale || m->swiglu_limit > 0.0f ||
+        m->a->nh || m->a->ink || m->a->gelu || m->n_obs || m->ana_tok ||
+        m->ana_mode || m->ana_frame || m->nskipq)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t ff = m->hlen[m->glist[i]];
+        if (ff % JANAS_QK || (most && ff != most))
+            return 0;
+        most = ff;
+    }
+    return most / JANAS_QK;
+}
+
+static void act_chunk_worker(void *arg, int tid, int n_threads)
+{
+    (void)tid;
+    (void)n_threads;
+    struct act_job *a = arg;
+    struct janas_llm_model *m = a->m;
+    uint32_t stride = m->ff_buf, per = a->chunks, total = a->n * per;
+    for (;;) {
+        uint32_t it = atomic_fetch_add_explicit(&a->next, 1u,
+                                                memory_order_relaxed);
+        if (it >= total)
+            break;
+        uint32_t i = it / per, c = it % per;
+        size_t g = m->glist[i];
+        uint32_t ff = m->hlen[g], o = c * JANAS_QK;
+        float *gt = m->gate + g * stride + o, *u = m->up + g * stride + o;
+        float *h = m->h + g * stride + o;
+        uint32_t r = 0;
+#if defined(__x86_64__)
+        if (m->avx2)
+            r = silu_mul_avx2(gt, u, h, JANAS_QK);
+#endif
+        for (; r < JANAS_QK && o + r < ff; r++)
+            h[r] = janas_silu_mul_det(gt[r], u[r]);
+        janas_q8k_quantize_det(h, m->hq + (size_t)g * stride / JANAS_QK + c,
+                               JANAS_QK);
     }
 }
 
@@ -265,6 +317,7 @@ struct router_job {
     uint32_t ne; /* the layer's experts: the model's, or fewer (Nemotron-H) */
     const float *x; /* the input (NULL: m->xn) and the scores (NULL: */
     float *out;     /* m->router), n rows of each */
+    atomic_uint next;
 };
 
 static float dot_f16_ref(const uint16_t *w, const float *x, uint32_t n)
@@ -298,12 +351,18 @@ dot_f16_avx2(const uint16_t *w, const float *x, uint32_t n)
 
 static void router_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct router_job *r = arg;
     struct janas_llm_model *m = r->m;
     uint32_t ne = m->n_expert, dm = m->d_model;
     const float *in = r->x ? r->x : m->xn;
     float *out = r->out ? r->out : m->router;
-    for (uint32_t e = (uint32_t)tid; e < r->ne; e += (uint32_t)n_threads)
+    for (;;) {
+        uint32_t e = atomic_fetch_add_explicit(&r->next, 1u,
+                                               memory_order_relaxed);
+        if (e >= r->ne)
+            break;
         for (uint32_t j = 0; j < r->n; j++) {
             const float *x = in + (size_t)j * dm;
             if (r->w32) {
@@ -320,6 +379,7 @@ static void router_worker(void *arg, int tid, int n_threads)
 #endif
             out[(size_t)j * ne + e] = dot_f16_ref(w, x, dm);
         }
+    }
 }
 
 /*
@@ -511,9 +571,13 @@ static void run_experts(struct janas_llm_model *m,
             m, runs[r].expert < 0 ? m->n_expert : (uint32_t)runs[r].expert,
             runs[r].base[2] + runs[r].mx[2].offset, runs[r].plane[0],
             runs[r].plane[1], &runs[r].mx[2]);
-    struct act_job aj = {m, ng, act_parts(m, ng)};
+    struct act_job aj;
+    aj.m = m, aj.n = ng, aj.parts = act_parts(m, ng), aj.chunks = 0;
+    atomic_init(&aj.next, 0);
     if (aj.parts)
         EX_T(ex_act, janas_pool_run(m->compute, act_parts_worker, &aj));
+    else if ((aj.chunks = act_chunks(m, ng)) != 0)
+        EX_T(ex_act, janas_pool_run(m->compute, act_chunk_worker, &aj));
     else
         EX_T(ex_act, janas_pool_run(m->compute, act_worker, &aj));
     if (m->n_obs) /* the observers: the pass's pairs done */
@@ -608,6 +672,7 @@ int janas_m_route_rank(struct janas_llm_model *m, uint32_t l, uint32_t n,
     /* xn and router are free between layers: l + 1 norms into xn first */
     janas_m_norm_quant(m, f32(m, ly->ffn_norm), 0, n);
     struct router_job rj = {.m = m, .w = ly->router16, .n = n, .ne = ne};
+    atomic_init(&rj.next, 0);
     janas_pool_run(m->compute, router_worker, &rj); /* 512 x 2048 a layer */
     for (uint32_t j = 0; j < n; j++) {
         float *r = m->router + (size_t)j * ne;
@@ -644,6 +709,7 @@ int janas_m_rank_ahead(struct janas_llm_model *m, uint32_t l, const float *xn,
         x[i] = fabsf(wa[i]) > 1e-12f ? xn[i] / wa[i] * wb[i] : 0.0f;
     struct router_job rj = {
         .m = m, .w = b->router16, .n = 1, .ne = ne, .x = x, .out = r};
+    atomic_init(&rj.next, 0);
     janas_pool_run(m->compute, router_worker, &rj);
     for (uint32_t i = 0; i < k; i++) {
         uint32_t best = 0;
@@ -809,19 +875,33 @@ struct axpy_job {
     const uint32_t *first; /* token j's pairs: rows list[first[j]..[j+1]) */
     const uint32_t *list;
     uint32_t n;
+    atomic_uint next;
 };
 
+/* Blockspec's MoeBlock reduction: chunks of 256 columns of every token
+   claimed by all threads, each element still added in its token's top-k
+   order (bit for bit the same as the token-at-a-time loop). */
 static void axpy_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct axpy_job *a = arg;
     struct janas_llm_model *m = a->m;
-    uint32_t w = m->moe_w;
-    for (uint32_t j = (uint32_t)tid; j < a->n; j += (uint32_t)n_threads)
+    uint32_t w = m->moe_w, chunks = (w + 255) / 256, total = a->n * chunks;
+    for (;;) {
+        uint32_t it = atomic_fetch_add_explicit(&a->next, 1u,
+                                                memory_order_relaxed);
+        if (it >= total)
+            break;
+        uint32_t j = it / chunks, o = (it % chunks) * 256;
+        uint32_t len = w - o < 256 ? w - o : 256;
         for (uint32_t c = a->first[j]; c < a->first[j + 1]; c++) {
             uint32_t g = a->list[c];
-            janas_axpy_f32(m->moe_out + (size_t)j * w, m->pair_w[m->order[g]],
-                           m->dout + (size_t)g * w, w);
+            janas_axpy_f32(m->moe_out + (size_t)j * w + o,
+                           m->pair_w[m->order[g]],
+                           m->dout + (size_t)g * w + o, len);
         }
+    }
 }
 
 /*
@@ -955,6 +1035,7 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
                                 .w32 = ly->router32,
                                 .n = n,
                                 .ne = ly->n_exp ? ly->n_exp : m->n_expert};
+        atomic_init(&rj.next, 0);
         janas_pool_run(m->compute, router_worker, &rj);
         if (janas_m_exp_tracing())
             t_route = now();
@@ -1106,7 +1187,9 @@ int janas_m_moe_block(struct janas_llm_model *m, const struct layer *ly,
         memcpy(fill, first, n * sizeof(uint32_t));
         for (uint32_t g = 0; g < nt; g++)
             list[fill[m->pair_tok[m->order[g]]]++] = g;
-        struct axpy_job aj = {m, first, list, n};
+        struct axpy_job aj;
+        aj.m = m, aj.first = first, aj.list = list, aj.n = n;
+        atomic_init(&aj.next, 0);
         EX_T(ex_axpy, janas_pool_run(m->compute, axpy_worker, &aj));
     }
     if (ly->lat_down) {

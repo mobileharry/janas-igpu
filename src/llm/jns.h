@@ -181,6 +181,20 @@ int janas_jns_pread(const struct janas_jns *j, void *dst, size_t n,
                     uint64_t off);
 void janas_jns_close(struct janas_jns *j);
 
+/* A resident tensor's bytes mapped read-only from its file. */
+struct janas_map {
+    void *view;
+    void *handle;
+    size_t len;
+    const uint8_t *ptr;
+};
+int janas_jns_map_tensor(struct janas_jns *j, const struct janas_jns_tensor *t,
+                         struct janas_map *out);
+void janas_jns_unmap_tensor(struct janas_jns *j, struct janas_map *m);
+/* Ask the system to bring the pages of rows into memory without blocking. */
+void janas_prefetch_rows(const uint8_t *base, const uint32_t *rows,
+                         uint32_t n, size_t rb);
+
 /*
  * Metadata lookups. Return 0 when the key exists with a compatible scalar
  * type (any integer type for _u32, f32 or f64 for _f32), -1 otherwise.

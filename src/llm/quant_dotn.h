@@ -176,7 +176,7 @@ DOTN(q4k_dotn_body)(const struct janas_block_q4k *w,
            accm4n = _mm_setzero_ps();
     __m256 acc8 = _mm256_setzero_ps(), accm8 = _mm256_setzero_ps();
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         uint32_t u[4];
         unpack_scales_u32(w[b].scales, u);
@@ -316,7 +316,7 @@ DOTN(q5k_dotn_body)(const struct janas_block_q5k *w,
     __m128 acc4 = _mm_setzero_ps();
     __m256 acc8 = _mm256_setzero_ps(), accm8 = _mm256_setzero_ps();
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         uint32_t u[4];
         unpack_scales_u32(w[b].scales, u);
@@ -524,7 +524,7 @@ DOTN(q6k_dotn_body)(const struct janas_block_q6k *w,
     __m128 acc4 = _mm_setzero_ps();
     __m256 acc8 = _mm256_setzero_ps();
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         const int8_t *sc = w[b].scales;
         /* the sixteen scales once, as int16, and the two halves spread over
@@ -1276,7 +1276,7 @@ DOTN(iq4xs_dotn_body)(const struct janas_block_iq4xs *w,
     const __m256i levels = DOTN(iq4_levels)();
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         __m256i q[8], aq[8], sc[8];
         _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
@@ -5532,7 +5532,7 @@ DOTN(q3k_dotn_body)(const struct janas_block_q3k *w,
     const __m256i three = _mm256_set1_epi8(3), four = _mm256_set1_epi8(4);
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         /* register k holds groups 2k (low lane) and 2k + 1 (high): the
            scales as int16, the even ones in the low lane and the odd ones in
@@ -5646,7 +5646,7 @@ DOTN(iq3s_dotn_body)(const struct janas_block_iq3s *w,
     const __m256i one = _mm256_set1_epi8(1);
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         __m256i lv[8], sg[8], sc[8];
         _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)
@@ -6026,7 +6026,7 @@ DOTN(iq1t_dotn_body)(const struct janas_block_iq1t *w,
     float acc[8] = {0};
     const __m256i three = _mm256_set1_epi8(3);
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         const __m256i q0 = _mm256_loadu_si256((const __m256i *)w[b].qs),
                       q1 = _mm256_loadu_si256((const __m256i *)(w[b].qs + 32));
@@ -6124,7 +6124,7 @@ DOTN(iq2t_dotn_body)(const struct janas_block_iq2t *w,
 {
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         const __m256i q0 = _mm256_loadu_si256((const __m256i *)w[b].qs),
                       q1 = _mm256_loadu_si256((const __m256i *)(w[b].qs + 32));
@@ -6216,7 +6216,7 @@ DOTN(iq3t_dotn_body)(const struct janas_block_iq3t *w,
 {
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         __m256i sum[8];
         _Pragma("GCC unroll 8") for (int v = 0; v < nv; v++) sum[v] =
@@ -6310,7 +6310,7 @@ DOTN(q2k_dotn_body)(const struct janas_block_q2k *w,
     const __m256i three = _mm256_set1_epi8(3);
     float acc[8] = {0}, accm[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         __m256i q[8], sc[8];
         __m128i m8 = _mm_loadu_si128((const __m128i *)w[b].scales);
@@ -6415,7 +6415,7 @@ DOTN(iq3xxs_dotn_body)(const struct janas_block_iq3xxs *w,
 {
     float acc[8] = {0};
     for (size_t b = 0; b < nb; b++) {
-        if (nv <= 2)
+        if (nv <= 8)
             DOTN(prefetch_ahead)(&w[b], sizeof(w[b]));
         __m256i lv[8], sg[8], sc[8];
         _Pragma("GCC unroll 8") for (int g = 0; g < 8; g++)

@@ -1061,9 +1061,9 @@ int janas_llm_session_append(struct janas_llm_session *s, const int32_t *tokens,
 /* Adaptive draft chain (blockspec R59): stop a draft chain once its
    cumulative confidence falls below 0.7 (JANAS_DRAFT_MIN_CONF or
    BLOCKSPEC_DRAFT_MIN_CONF overrides; 0 restores the planner alone).
-   R61 measured 0.7 on both the blockspec short prompt and the four short
-   prompts: pruning low-confidence drafts cuts the expert union and the
-   target pass cost more than the shorter chain costs. JANAS_DRAFT_CHAIN_K
+   blockspec's shorter-prompt 0.2 default was tried in R62: the longer chains
+   enlarged the expert union and slowed plan/code/prose, and the edit greedy
+   text changed with the block size, so 0.7 stays the default. JANAS_DRAFT_CHAIN_K
    caps the drafts in a pass (default 4: blockspec's W=5 block including the
    accepted token). */
 static float adaptive_draft_conf(struct janas_llm_session *s)

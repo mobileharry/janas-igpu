@@ -87,6 +87,11 @@ struct janas_gg_rd {
 int janas_gg_slot_reads(const struct janas_gg *g, uint32_t l, uint32_t e,
                         uint64_t bytes, struct janas_gg_rd *rd);
 
+/* A resident tensor's original file part, offset and bytes (only where it
+   is laid out as it is: K_COPY/K_ALIAS). 0, or -1. */
+int janas_gg_tensor_file(const struct janas_gg *g, const char *name, int *fd,
+                         uint64_t *off, uint64_t *bytes);
+
 /* The parts: their number, the path of part i. */
 int janas_gg_parts(const struct janas_gg *g);
 const char *janas_gg_part_path(const struct janas_gg *g, int i);

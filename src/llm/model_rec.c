@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
 
 #include "attention.h"
 #include "common/pool.h"
@@ -41,6 +42,7 @@ struct ssm_job {
     struct janas_llm_model *m;
     const struct layer *ly;
     uint32_t n;
+    atomic_uint next;
 };
 
 static void conv_head_ref(struct janas_llm_model *m, const float *wt,
@@ -124,6 +126,8 @@ static void l2_norm_ref(float *x, uint32_t n, float eps)
 
 static void conv_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct ssm_job *a = arg;
     struct janas_llm_model *m = a->m;
     uint32_t cc = m->conv_ch, ds = m->ds, kd = m->n_kh * ds;
@@ -133,8 +137,12 @@ static void conv_worker(void *arg, int tid, int n_threads)
                  (size_t)a->ly->slot * (m->d_conv - 1) * cc;
     float *dst = m->cur->conv_buf + (size_t)(1 - m->cur->src) * sz +
                  (size_t)a->ly->slot * (m->d_conv - 1) * cc;
-    for (uint32_t c0 = (uint32_t)tid * ds; c0 < cc;
-         c0 += (uint32_t)n_threads * ds) {
+    for (;;) {
+        uint32_t hi = atomic_fetch_add_explicit(&a->next, 1u,
+                                                memory_order_relaxed);
+        uint32_t c0 = hi * ds;
+        if (c0 >= cc)
+            break;
 #if defined(__x86_64__)
         if (m->avx2)
             conv_head_avx2(m, a->ly->conv_t, src, dst, c0, a->n);
@@ -164,14 +172,20 @@ static void conv_worker(void *arg, int tid, int n_threads)
  */
 static void rec_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct ssm_job *a = arg;
     struct janas_llm_model *m = a->m;
     uint32_t ds = m->ds, nv = m->n_vh, rf = nv / m->n_kh, kd = m->n_kh * ds;
     uint32_t cc = m->conv_ch, blocks = ds / SSM_ROWS;
     size_t sz = (size_t)m->n_rec * nv * ds * ds;
     float scale = 1.0f / sqrtf((float)ds), junk[SSM_ROWS];
-    for (uint32_t it = (uint32_t)tid; it < nv * blocks;
-         it += (uint32_t)n_threads) {
+    uint32_t total = nv * blocks;
+    for (;;) {
+        uint32_t it = atomic_fetch_add_explicit(&a->next, 1u,
+                                                memory_order_relaxed);
+        if (it >= total)
+            break;
         uint32_t h = it / blocks, r0 = it % blocks * SSM_ROWS;
         uint32_t g = m->vmap_mod ? h % m->n_kh : h / rf;
         size_t off = (((size_t)a->ly->slot * nv + h) * ds + r0) * ds;
@@ -233,13 +247,19 @@ gate_avx2(float *o, const float *z, const float *w, uint32_t n, float eps,
       (token, value head). */
 static void gate_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct ssm_job *a = arg;
     struct janas_llm_model *m = a->m;
     uint32_t ds = m->ds, nv = m->n_vh, rf = nv / m->n_kh;
     uint32_t gsz = 2 * ds + 2 * ds * rf;
     const float *w = f32(m, a->ly->ssm_norm);
-    for (uint32_t it = (uint32_t)tid; it < a->n * nv;
-         it += (uint32_t)n_threads) {
+    uint32_t total = a->n * nv;
+    for (;;) {
+        uint32_t it = atomic_fetch_add_explicit(&a->next, 1u,
+                                                memory_order_relaxed);
+        if (it >= total)
+            break;
         uint32_t j = it / nv, h = it % nv, g = h / rf, r = h % rf;
         float *o = m->att + (size_t)j * m->d_inner + (size_t)h * ds;
         const float *z =
@@ -270,16 +290,23 @@ struct ba_job {
     const struct layer *ly;
     const float *xn;
     uint32_t n;
+    atomic_uint next;
 };
 
 static void ba_worker(void *arg, int tid, int n_threads)
 {
+    (void)tid;
+    (void)n_threads;
     struct ba_job *b = arg;
     struct janas_llm_model *m = b->m;
     uint32_t dm = m->d_model, nv = m->n_vh;
     const float *wb = b->ly->ssm_beta, *wa = b->ly->ssm_alpha;
     uint32_t total = b->n * nv;
-    for (uint32_t k = (uint32_t)tid; k < total; k += (uint32_t)n_threads) {
+    for (;;) {
+        uint32_t k = atomic_fetch_add_explicit(&b->next, 1u,
+                                               memory_order_relaxed);
+        if (k >= total)
+            break;
         uint32_t j = k / nv, h = k % nv;
         const float *xj = b->xn + (size_t)j * dm;
         m->ba[(size_t)j * 2 * nv + h] =
@@ -292,7 +319,8 @@ static void ba_worker(void *arg, int tid, int n_threads)
 void janas_m_rec_ba(struct janas_llm_model *m, const struct layer *ly,
                     const float *xn, uint32_t n)
 {
-    struct ba_job b = {m, ly, xn, n};
+    struct ba_job b = {.m = m, .ly = ly, .xn = xn, .n = n};
+    atomic_init(&b.next, 0);
     janas_pool_run(m->compute, ba_worker, &b);
 }
 
@@ -609,7 +637,8 @@ void janas_m_rec_core(struct janas_llm_model *m, const struct layer *ly,
               m->big + (size_t)(n - 1) * m->qkvz_dim +
                   (ly->ssm_qkv ? m->conv_ch : 0),
               m->d_inner);
-    struct ssm_job sj = {m, ly, n};
+    struct ssm_job sj = {.m = m, .ly = ly, .n = n};
+    atomic_init(&sj.next, 0);
     janas_pool_run(m->compute, conv_worker, &sj);
     trace_row(m, "conv_out",
               m->conv_out + (size_t)(m->cur->replay + n - 1) * cc, cc);
@@ -620,6 +649,7 @@ void janas_m_rec_core(struct janas_llm_model *m, const struct layer *ly,
         trace_row(m, "conv_v_h31", co + 2 * kd + (size_t)31 * ds, ds);
         trace_row(m, "conv_v_h0", co + 2 * kd, ds);
     }
+    atomic_init(&sj.next, 0);
     janas_pool_run(m->compute, rec_worker, &sj);
     trace_row(m, "ssm_raw", m->att + (size_t)(n - 1) * m->d_inner, m->d_inner);
     if (m->trace >= 3) {
@@ -632,6 +662,7 @@ void janas_m_rec_core(struct janas_llm_model *m, const struct layer *ly,
                 m->decay[(size_t)(a + n - 1) * nv],
                 m->decay[(size_t)(a + n - 1) * nv + 31]);
     }
+    atomic_init(&sj.next, 0);
     janas_pool_run(m->compute, gate_worker, &sj);
     trace_row(m, "ssm_gated", m->att + (size_t)(n - 1) * m->d_inner,
               m->d_inner);

@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -711,6 +712,15 @@ static uint32_t run_end(const struct qsa_query *t, uint32_t i, uint32_t lim)
     return j;
 }
 
+static uint32_t run_end_pos(const uint32_t *pos, uint32_t i, uint32_t np,
+                            uint32_t lim)
+{
+    uint32_t j = i + 1;
+    while (j < np && j - i < lim && pos[j] == pos[j - 1] + 1)
+        j++;
+    return j;
+}
+
 /* one token as q_run, on the sixteen-bit kernels: qi and qs its query heads
    at sixteen bits, wb rep rows of JANAS_ATTN_K16_ROWS floats */
 static void q_run16(struct qsa_query *t, int16_t *qi, float *qs, float *wb)
@@ -840,6 +850,134 @@ static void q_block_worker(void *arg, int tid, int n_threads)
     }
 }
 
+/* Prompt blocks of a few tokens: positions chosen per token first, then the
+   attention of each (token, KV group, chunk of query heads) in parallel on
+   its own scratch. A head's numbers are the same operations in the same
+   order as q_run16's (the kernels group heads without changing a slot). */
+struct q_block_par {
+    struct janas_llm_model *m;
+    const struct layer *ly;
+    const float *pool;
+    const struct janas_seq *sq;
+    uint32_t r0, n, pos0, step;
+    uint32_t npos[8];
+    atomic_uint next;
+};
+
+static void q_block_prep_worker(void *arg, int tid, int n_threads)
+{
+    (void)n_threads;
+    struct q_block_par *a = arg;
+    struct janas_llm_model *m = a->m;
+    uint32_t tidx = (uint32_t)tid;
+    if (tidx >= 8 || tidx >= a->n)
+        return;
+    uint32_t i = tidx, r = m->ix_ratio, keep = m->ix_top / r,
+             nh = m->ix_heads, d = m->ix_dim;
+    uint32_t j = a->r0 + i, p = a->pos0 + i, blocks = (p + 1) / r;
+    if (blocks <= keep) {
+        a->npos[i] = 0;
+        return;
+    }
+    struct janas_qsa_scr *s = &m->ix_scr[i];
+    block_scores(m, a->pool, m->ix_qs + (size_t)j * nh * d, 0, blocks,
+                 s->score);
+    a->npos[i] = q_positions(m, p, s->score, s->tmp, s->pos);
+}
+
+static void q_block_par_worker(void *arg, int tid, int n_threads)
+{
+    struct q_block_par *a = arg;
+    struct janas_llm_model *m = a->m;
+    const struct layer *ly = a->ly;
+    const struct janas_seq *sq = a->sq;
+    uint32_t hd = ly->hd, nkv = ly->n_kv, nh = m->n_head, rep = nh / nkv,
+             qd = nh * hd, step = a->step, nch = rep / step;
+    struct janas_qsa_scr *s = &m->ix_scr[tid];
+    float scale = 1.0f / sqrtf((float)hd);
+    (void)tid;
+    (void)n_threads;
+    uint32_t total = a->n * nkv * nch;
+    for (;;) {
+        uint32_t task = atomic_fetch_add_explicit(&a->next, 1u,
+                                                  memory_order_relaxed);
+        if (task >= total)
+            break;
+        uint32_t i = task / (nkv * nch), rem = task % (nkv * nch);
+        uint32_t g = rem / nch, ch = rem % nch, r0h = ch * step;
+        if (i >= 8 || !a->npos[i])
+            continue;
+        uint32_t j = a->r0 + i, np = a->npos[i];
+        const struct janas_qsa_scr *ps = &m->ix_scr[i];
+        const uint32_t *pos = ps->pos;
+        float *sc = s->sc;
+        int16_t *qi = s->qi;
+        float *qs = s->qs, *wb = s->wb;
+        const float *qbase = m->q + (size_t)j * qd;
+        float *outbase = m->att + (size_t)j * qd;
+        for (uint32_t sl = 0; sl < step; sl++) {
+            uint32_t h = g * rep + r0h + sl;
+            janas_attn_q16(qbase + (size_t)h * hd, hd,
+                           qi + (size_t)sl * hd, &qs[sl]);
+            memset(outbase + (size_t)h * hd, 0, hd * sizeof(float));
+        }
+        size_t row = (size_t)g * m->kv_cap[ly->slot];
+        const int8_t *K = sq->kcache + m->kv_off[ly->slot] + row * hd;
+        const float *ks = sq->kscale + m->ks_off[ly->slot] + row;
+        for (uint32_t ip = 0, jp; ip < np; ip = jp) {
+            jp = run_end_pos(pos, ip, np, np);
+            uint32_t p0 = pos[ip];
+            const int16_t *qq[8];
+            float qv[8], *scr[8];
+            for (uint32_t sl = 0; sl < step; sl++) {
+                qq[sl] = qi + (size_t)sl * hd;
+                qv[sl] = qs[sl];
+                scr[sl] = sc + (size_t)sl * np + ip;
+            }
+            janas_attn_scores16(qq, qv, K + (size_t)p0 * hd, ks + p0,
+                                jp - ip, hd, scale, scr, (int)step);
+        }
+        const float *vs =
+            sq->vscale + m->ks_off[ly->slot] + (size_t)g * m->kv_cap[ly->slot];
+        for (uint32_t sl = 0; sl < step; sl++) {
+            float *rowsc = sc + (size_t)sl * np, mx = -INFINITY;
+            for (uint32_t q = 0; q < np; q++)
+                if (rowsc[q] > mx)
+                    mx = rowsc[q];
+            double sum = 0.0;
+            for (uint32_t q = 0; q < np; q++) {
+                float d = rowsc[q] - mx;
+                rowsc[q] = d < -80.0f ? 0.0f : janas_expf(d);
+                sum += rowsc[q];
+            }
+            for (uint32_t q = 0; q < np; q++) {
+                float w = (float)(rowsc[q] / sum) * vs[pos[q]];
+                rowsc[q] = w >= FLT_MIN || w <= -FLT_MIN ? w : 0.0f;
+            }
+        }
+        const int8_t *V = sq->vcache + m->vv_off[ly->slot] +
+                          (size_t)g * m->kv_cap[ly->slot] * hd;
+        for (uint32_t ip = 0, jp; ip < np; ip = jp) {
+            jp = run_end_pos(pos, ip, np, JANAS_ATTN_K16_ROWS);
+            uint32_t p0 = pos[ip], nt = jp - ip;
+            float *w[8], *po[8];
+            for (uint32_t sl = 0; sl < step; sl++) {
+                w[sl] = wb + (size_t)sl * JANAS_ATTN_K16_ROWS;
+                memcpy(w[sl], sc + (size_t)sl * np + ip, nt * sizeof(float));
+                po[sl] = s->part + (size_t)sl * hd;
+            }
+            janas_attn_values16(w, V + (size_t)p0 * hd, nt, hd, po,
+                                (int)step);
+            for (uint32_t sl = 0; sl < step; sl++) {
+                uint32_t h = g * rep + r0h + sl;
+                float *o = outbase + (size_t)h * hd;
+                for (uint32_t e = 0; e < hd; e++)
+                    o[e] += po[sl][e];
+            }
+        }
+    }
+}
+
 static void scratch_free(struct janas_llm_model *m)
 {
     struct janas_qsa_scr *s = m->ix_scr;
@@ -948,6 +1086,29 @@ static void qsa_piece(struct janas_llm_model *m, const struct layer *ly,
        over the heads only: past its budget a block of Qwen4-35B-A3B
        cost 34 ms a token instead of 16) */
     if (n > 1 && q_scratch(m) == 0) {
+        uint32_t nkv = ly->n_kv, nh = m->n_head, rep = nkv ? nh / nkv : 0;
+        uint32_t step = rep % 2 == 0 ? 2 : 1;
+        int par = n <= 8 && rep && rep % step == 0 &&
+                  qsa_int16_at(m, pos0 + n - 1);
+        for (uint32_t q = 0; par && q < n; q++) {
+            uint32_t p = pos0 + q;
+            if ((p + 1) / r > keep && !qsa_int16_at(m, p))
+                par = 0;
+        }
+        if (par) {
+            struct q_block_par qb = {.m = m,
+                                     .ly = ly,
+                                     .pool = pool,
+                                     .sq = sq,
+                                     .r0 = r0,
+                                     .n = n,
+                                     .pos0 = pos0,
+                                     .step = step};
+            atomic_init(&qb.next, 0);
+            janas_pool_run(m->compute, q_block_prep_worker, &qb);
+            janas_pool_run(m->compute, q_block_par_worker, &qb);
+            return;
+        }
         struct q_block qb = {.m = m,
                              .ly = ly,
                              .pool = pool,

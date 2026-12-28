@@ -695,6 +695,8 @@ struct janas_llm_model {
     uint32_t ng_off[JANAS_NG_MAX_HEADS], ng_vocab[JANAS_NG_MAX_HEADS];
     int32_t ng_eos;
     const struct janas_jns_tensor *ng_tab;
+    struct janas_map ng_map;
+    const uint8_t *ng_rows; /* mapped rows of ng_tab (no pread), or NULL */
     float *ng_emb, *ng_kq, *ng_val, *ng_gv;
     uint8_t *ng_raw;
     /* PLE read_ahead: the next block's table rows read in the page
@@ -1150,6 +1152,8 @@ int janas_m_hc_cpu_dense(struct janas_llm_model *m, char *err, size_t err_len);
 void janas_m_hc_free(struct janas_llm_model *m);
 int janas_m_hc_layers(struct janas_llm_model *m, const int32_t *tokens,
                       uint32_t n, uint32_t pos0);
+void janas_m_hc_ple_prefetch(struct janas_llm_model *m, const int32_t *tokens,
+                             uint32_t n, uint32_t pos0);
 /* the same in parts (janas_llm_model_forward_group): the streams set to
    the embeddings in m->x, then layer l on them (0, or -1) */
 void janas_m_hc_start(struct janas_llm_model *m, uint32_t n);

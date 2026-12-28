@@ -1048,6 +1048,32 @@ uint64_t janas_gg_file_bytes(const struct janas_gg *g)
     return g->file_bytes;
 }
 
+int janas_gg_tensor_file(const struct janas_gg *g, const char *name,
+                         int *fd, uint64_t *off, uint64_t *bytes)
+{
+    if (!g || !name)
+        return -1;
+    for (size_t i = 0; i < g->n_res; i++) {
+        const struct gt *t = g->res[i];
+        char nm[128];
+        if (t->alias[0])
+            snprintf(nm, sizeof(nm), "%s", t->alias);
+        else
+            str_copy(&t->t->name, nm, sizeof(nm));
+        if (strcmp(nm, name) != 0)
+            continue;
+        if (t->expert || (t->kind != K_COPY && t->kind != K_ALIAS))
+            return -1;
+        if ((int)t->part >= g->n_parts)
+            return -1;
+        *fd = g->parts[t->part].fd;
+        *off = t->base + t->t->offset + t->src_off;
+        *bytes = t->new_bytes;
+        return 0;
+    }
+    return -1;
+}
+
 int janas_gg_parts(const struct janas_gg *g)
 {
     return g->n_parts;
